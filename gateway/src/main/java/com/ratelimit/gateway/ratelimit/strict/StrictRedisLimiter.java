@@ -2,6 +2,7 @@ package com.ratelimit.gateway.ratelimit.strict;
 
 import com.ratelimit.gateway.ratelimit.FailureModeLimiter;
 import com.ratelimit.gateway.ratelimit.api.Decision;
+import com.ratelimit.gateway.ratelimit.api.QueueListener;
 import com.ratelimit.gateway.ratelimit.api.RateLimiter;
 import com.ratelimit.gateway.redis.LuaScript;
 import com.ratelimit.gateway.redis.RedisBreaker;
@@ -118,6 +119,7 @@ public class StrictRedisLimiter implements RateLimiter {
     private final Semaphore waiting;
     private final RedisBreaker breaker;
     private final RateLimiter onFailure;
+    private final QueueListener queued;
     private final AtomicLong lastFailureLogNanos = new AtomicLong(System.nanoTime() - LOG_INTERVAL_NANOS);
 
     /** This and the next two constructors are for tests of the limiting itself: no breaker, failures let through. */
@@ -146,6 +148,13 @@ public class StrictRedisLimiter implements RateLimiter {
      */
     public StrictRedisLimiter(Supplier<StatefulRedisConnection<String, String>> connection, Semaphore waiting,
             RedisBreaker breaker, RateLimiter onFailure) {
+        this(connection, waiting, breaker, onFailure, QueueListener.NONE);
+    }
+
+    /** @param queued told while a leaky-bucket request waits */
+    public StrictRedisLimiter(Supplier<StatefulRedisConnection<String, String>> connection, Semaphore waiting,
+            RedisBreaker breaker, RateLimiter onFailure, QueueListener queued) {
+        this.queued = queued;
         this.connection = connection;
         this.waiting = waiting;
         this.breaker = breaker;
@@ -196,11 +205,14 @@ public class StrictRedisLimiter implements RateLimiter {
                 return Decision.queueFull(capacity, Math.max(1, result.get(2)), resetMs);
             }
             if (waitMs > 0) {
+                Runnable done = queued.waiting(rule);
                 try {
                     Thread.sleep(waitMs);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt(); // the caller is going away; the reserved slot simply goes unused
                     return Decision.queueFull(capacity, Math.max(1, (long) Math.ceil(intervalMs)), resetMs);
+                } finally {
+                    done.run();
                 }
             }
             long queued = Math.round(waitMs / intervalMs); // requests ahead of this one

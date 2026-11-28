@@ -2,11 +2,16 @@ package com.ratelimit.gateway.metrics;
 
 import com.ratelimit.gateway.auth.AuthException;
 import com.ratelimit.gateway.ratelimit.api.Decision;
+import com.ratelimit.gateway.ratelimit.api.QueueListener;
+import com.ratelimit.gateway.ratelimit.api.Reason;
+import com.ratelimit.gateway.ratelimit.sync.LeaseListener;
 import com.ratelimit.gateway.redis.RedisCallListener;
+import com.ratelimit.rules.Algorithm;
 import com.ratelimit.rules.Rule;
 import io.lettuce.core.RedisCommandInterruptedException;
 import io.lettuce.core.RedisCommandTimeoutException;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
@@ -14,7 +19,11 @@ import java.time.Duration;
 import java.util.EnumMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
@@ -27,7 +36,7 @@ import org.springframework.stereotype.Component;
  * whoever reads the metrics. Rule names are chosen by operators, and there are as many series as rules.
  */
 @Component
-public class GatewayMetrics implements RedisCallListener {
+public class GatewayMetrics implements RedisCallListener, QueueListener, LeaseListener {
 
     /** How an attempt to call a downstream service ended. */
     public enum UpstreamOutcome {
@@ -60,6 +69,40 @@ public class GatewayMetrics implements RedisCallListener {
             Duration.ofMillis(10), Duration.ofMillis(25), Duration.ofMillis(50), Duration.ofMillis(100),
             Duration.ofMillis(200), Duration.ofMillis(500), Duration.ofSeconds(1)};
 
+    /** For waits in a leaky bucket's queue, which the rules cap at 60 s. */
+    static final Duration[] WAIT_BUCKETS = {
+            Duration.ofMillis(1), Duration.ofMillis(10), Duration.ofMillis(50), Duration.ofMillis(100),
+            Duration.ofMillis(250), Duration.ofMillis(500), Duration.ofSeconds(1), Duration.ofMillis(2_500),
+            Duration.ofSeconds(5), Duration.ofSeconds(10), Duration.ofSeconds(30), Duration.ofSeconds(60)};
+
+    /** With no attempt to borrow for this long, nothing is waiting on it, so no lag is reported. */
+    static final Duration QUIET_AFTER = Duration.ofSeconds(30);
+
+    /** How long borrowing for one rule has been failing. Guarded by itself. */
+    private static final class SyncState {
+        boolean failing;
+        long failingSinceNanos;
+        long latestAttemptNanos;
+
+        synchronized void attempted(boolean failed, long now) {
+            if (failed && (!failing || now - latestAttemptNanos >= QUIET_AFTER.toNanos())) {
+                failingSinceNanos = now; // a new run of failures
+            }
+            failing = failed;
+            latestAttemptNanos = now;
+        }
+
+        synchronized double lagSeconds(long now) {
+            return failing && now - latestAttemptNanos < QUIET_AFTER.toNanos() ? (now - failingSinceNanos) / 1e9 : 0;
+        }
+    }
+
+    private final MeterRegistry registry;
+    private final LongSupplier nanoClock;
+    private final Meter.MeterProvider<Timer> queueWait;
+    private final Meter.MeterProvider<Counter> leaseRequests;
+    private final Map<String, AtomicInteger> queueDepths = new ConcurrentHashMap<>();
+    private final Map<String, SyncState> syncStates = new ConcurrentHashMap<>();
     private final Meter.MeterProvider<Timer> requests;
     private final Meter.MeterProvider<Timer> upstream;
     private final Meter.MeterProvider<Counter> decisions;
@@ -68,7 +111,21 @@ public class GatewayMetrics implements RedisCallListener {
     private final Meter.MeterProvider<Timer> redisCalls;
     private final Map<AuthException.Reason, Counter> authFailures = new EnumMap<>(AuthException.Reason.class);
 
+    @Autowired
     public GatewayMetrics(MeterRegistry registry) {
+        this(registry, System::nanoTime);
+    }
+
+    GatewayMetrics(MeterRegistry registry, LongSupplier nanoClock) {
+        this.registry = registry;
+        this.nanoClock = nanoClock;
+        this.queueWait = Timer.builder("ratelimit.queue.wait")
+                .description("How long admitted leaky-bucket requests were told to wait for their turn, 0 included")
+                .serviceLevelObjectives(WAIT_BUCKETS)
+                .withRegistry(registry);
+        this.leaseRequests = Counter.builder("ratelimit.lease.requests")
+                .description("Attempts to borrow tokens for LOCAL_SYNC rules, by how they ended")
+                .withRegistry(registry);
         this.requests = Timer.builder("gateway.request")
                 .description("Time the gateway took over a request, from its arrival to the end of the response")
                 .serviceLevelObjectives(BUCKETS)
@@ -114,6 +171,40 @@ public class GatewayMetrics implements RedisCallListener {
         // the planned wait is the queue doing its job, not time spent deciding
         long deciding = Math.max(0, nanos - TimeUnit.MILLISECONDS.toNanos(decision.waitedMs()));
         decisionTime.withTags("rule", rule.name(), "mode", mode).record(Duration.ofNanos(deciding));
+        // only requests the queue really admitted: one that failed open was never in it
+        if (rule.algorithm() == Algorithm.LEAKY_BUCKET_QUEUE && decision.reason() == Reason.ALLOWED) {
+            queueWait.withTags("rule", rule.name()).record(Duration.ofMillis(decision.waitedMs()));
+        }
+    }
+
+    @Override
+    public Runnable waiting(Rule rule) {
+        AtomicInteger depth = queueDepths.computeIfAbsent(rule.name(), name -> {
+            var count = new AtomicInteger();
+            Gauge.builder("ratelimit.queue.depth", count, AtomicInteger::get)
+                    .description("Requests waiting in a leaky bucket's queue on this node right now")
+                    .tag("rule", name)
+                    .register(registry);
+            return count;
+        });
+        depth.incrementAndGet();
+        return depth::decrementAndGet;
+    }
+
+    @Override
+    public void leased(Rule rule, LeaseListener.Outcome outcome) {
+        leaseRequests.withTags("rule", rule.name(), "outcome", label(outcome)).increment();
+        boolean failed = outcome == LeaseListener.Outcome.FAILED || outcome == LeaseListener.Outcome.SKIPPED;
+        SyncState state = syncStates.computeIfAbsent(rule.name(), name -> {
+            var fresh = new SyncState();
+            Gauge.builder("ratelimit.sync.lag", fresh, s -> s.lagSeconds(nanoClock.getAsLong()))
+                    .description("How long borrowing has been failing for a rule that is still trying; 0 while it works")
+                    .baseUnit("seconds")
+                    .tag("rule", name)
+                    .register(registry);
+            return fresh;
+        });
+        state.attempted(failed, nanoClock.getAsLong());
     }
 
     /** A decision made by the rule's {@code failure_mode} because Redis could not be used. */

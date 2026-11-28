@@ -6,6 +6,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
 import com.ratelimit.gateway.ratelimit.api.Decision;
+import com.ratelimit.gateway.ratelimit.api.HeldState;
 import com.ratelimit.gateway.ratelimit.api.RateLimiter;
 import com.ratelimit.rules.Algorithm;
 import com.ratelimit.rules.Rule;
@@ -26,7 +27,7 @@ import java.util.function.LongSupplier;
  * <p>Idle expiry is handled by Caffeine's timer wheel, which is coarse: an expired bucket may stay
  * in memory (and in {@link #activeKeys()}) a while longer, but is never served once expired.
  */
-public class InMemoryRateLimiter implements RateLimiter {
+public class InMemoryRateLimiter implements RateLimiter, HeldState {
 
     /** Upper bound on the idle time, so a huge capacity / tiny rate cannot pin a bucket forever. */
     private static final long MAX_IDLE_TTL_NANOS = TimeUnit.DAYS.toNanos(30);
@@ -106,7 +107,14 @@ public class InMemoryRateLimiter implements RateLimiter {
         return Decision.rejected(params.capacity(), remaining, retryAfterMs, resetMs);
     }
 
-    /** Number of buckets currently held (approximate; drives the active-keys metric later). */
+    @Override
+    public void reportHeldState(Report report) {
+        // going through the map view does not count as access, so reporting keeps nothing alive
+        buckets.asMap().forEach((key, bucket) ->
+                report.tokens(key.ruleId(), bucket.availableMicro(nanoClock) / TokenBucketParams.MICRO));
+    }
+
+    /** Number of buckets currently held (approximate). */
     public long activeKeys() {
         return buckets.estimatedSize();
     }

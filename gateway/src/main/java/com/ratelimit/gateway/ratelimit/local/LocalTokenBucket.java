@@ -105,6 +105,26 @@ final class LocalTokenBucket {
         }
     }
 
+    /** What the balance would be now, refill included. Changes nothing, so it can be asked just to look. */
+    long availableMicro(LongSupplier nanoClock) {
+        TokenBucketParams params = seenParams;
+        long capacityMicro = params.capacityMicro();
+        lock.lock();
+        try {
+            if (!primed || micro >= capacityMicro) {
+                return capacityMicro;
+            }
+            long elapsed = nanoClock.getAsLong() - lastNanos;
+            if (elapsed <= 0) {
+                return micro;
+            }
+            long added = mulAddDivMod(elapsed, params.refillMicroPerSecond(), remainder, NANOS_PER_SECOND)[0];
+            return added >= capacityMicro - micro ? capacityMicro : micro + added;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     private void refill(long capacityMicro, long ratePerSec, long nowNanos) {
         long elapsed = nowNanos - lastNanos;
         if (elapsed > 0) {

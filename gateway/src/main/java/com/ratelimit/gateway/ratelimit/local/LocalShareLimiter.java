@@ -4,6 +4,8 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
 import com.ratelimit.gateway.ratelimit.api.Decision;
+import com.ratelimit.gateway.ratelimit.api.HeldState;
+import com.ratelimit.gateway.ratelimit.api.QueueListener;
 import com.ratelimit.gateway.ratelimit.api.RateLimiter;
 import com.ratelimit.rules.LeakyBucketParams;
 import com.ratelimit.rules.Rule;
@@ -33,7 +35,7 @@ import java.util.function.LongSupplier;
  * dropped after being idle long enough to have fully recovered, or earlier if more than {@code maxKeys}
  * keys are held, which bounds memory at the price of a fresh allowance for a dropped key.
  */
-public class LocalShareLimiter implements RateLimiter {
+public class LocalShareLimiter implements RateLimiter, HeldState {
 
     private static final long IDLE_MARGIN_NANOS = TimeUnit.SECONDS.toNanos(1);
 
@@ -60,6 +62,7 @@ public class LocalShareLimiter implements RateLimiter {
     private final LongSupplier nanoClock;
     private final Sleeper sleeper;
     private final Semaphore waiting;
+    private final QueueListener queued;
     private final InMemoryRateLimiter tokenBuckets;
     private final Cache<StateKey, Held<LocalSlidingWindow>> windows;
     private final Cache<StateKey, Held<LocalLeakyBucket>> queues;
@@ -70,20 +73,24 @@ public class LocalShareLimiter implements RateLimiter {
      * @param maxWaiting how many leaky-bucket requests this node may hold at once; more are turned away
      */
     public LocalShareLimiter(IntSupplier nodeCount, long maxKeys, int maxWaiting) {
-        this(nodeCount, maxKeys, new Semaphore(maxWaiting));
+        this(nodeCount, maxKeys, new Semaphore(maxWaiting), QueueListener.NONE);
     }
 
-    /** @param waiting as above, but a bound shared with whatever else holds leaky-bucket requests on this node */
-    public LocalShareLimiter(IntSupplier nodeCount, long maxKeys, Semaphore waiting) {
-        this(nodeCount, maxKeys, waiting, System::nanoTime, TimeUnit.NANOSECONDS::sleep);
+    /**
+     * @param waiting as above, but a bound shared with whatever else holds leaky-bucket requests on this node
+     * @param queued  told while a leaky-bucket request waits
+     */
+    public LocalShareLimiter(IntSupplier nodeCount, long maxKeys, Semaphore waiting, QueueListener queued) {
+        this(nodeCount, maxKeys, waiting, queued, System::nanoTime, TimeUnit.NANOSECONDS::sleep);
     }
 
     LocalShareLimiter(IntSupplier nodeCount, long maxKeys, int maxWaiting, LongSupplier nanoClock, Sleeper sleeper) {
-        this(nodeCount, maxKeys, new Semaphore(maxWaiting), nanoClock, sleeper);
+        this(nodeCount, maxKeys, new Semaphore(maxWaiting), QueueListener.NONE, nanoClock, sleeper);
     }
 
-    private LocalShareLimiter(IntSupplier nodeCount, long maxKeys, Semaphore waiting, LongSupplier nanoClock,
-            Sleeper sleeper) {
+    private LocalShareLimiter(IntSupplier nodeCount, long maxKeys, Semaphore waiting, QueueListener queued,
+            LongSupplier nanoClock, Sleeper sleeper) {
+        this.queued = queued;
         this.nodeCount = nodeCount;
         this.nanoClock = nanoClock;
         this.sleeper = sleeper;
@@ -158,11 +165,14 @@ public class LocalShareLimiter implements RateLimiter {
                 return Decision.queueFull(shownLimit, Math.max(1, millisUp(outcome.retryAfterNanos())), resetMs);
             }
             if (outcome.waitNanos() > 0) {
+                Runnable done = queued.waiting(rule);
                 try {
                     sleeper.sleep(outcome.waitNanos());
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt(); // the caller is going away; the slot simply goes unused
                     return Decision.queueFull(shownLimit, Math.max(1, millisUp(intervalNanos)), resetMs);
+                } finally {
+                    done.run();
                 }
             }
             long ahead = Math.round((double) outcome.waitNanos() / intervalNanos);
@@ -171,6 +181,13 @@ public class LocalShareLimiter implements RateLimiter {
         } finally {
             waiting.release();
         }
+    }
+
+    @Override
+    public void reportHeldState(Report report) {
+        tokenBuckets.reportHeldState(report);
+        windows.asMap().keySet().forEach(key -> report.key(key.ruleId()));
+        queues.asMap().keySet().forEach(key -> report.key(key.ruleId()));
     }
 
     private static void requireSingle(int cost, String because) {

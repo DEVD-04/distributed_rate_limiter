@@ -3,6 +3,7 @@ package com.ratelimit.gateway.ratelimit.sync;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.ratelimit.gateway.ratelimit.api.Decision;
+import com.ratelimit.gateway.ratelimit.api.HeldState;
 import com.ratelimit.gateway.ratelimit.api.RateLimiter;
 import com.ratelimit.gateway.ratelimit.sync.LeaseSource.Lease;
 import com.ratelimit.gateway.redis.RedisSkippedException;
@@ -62,7 +63,7 @@ import org.slf4j.LoggerFactory;
  * <p>Each (rule, key) has its own lock, held only for a few field updates and never during a call. A
  * {@link ReentrantLock} and futures are used, so a waiting virtual thread is never pinned.
  */
-public class LocalSyncLimiter implements RateLimiter {
+public class LocalSyncLimiter implements RateLimiter, HeldState {
 
     private static final Logger log = LoggerFactory.getLogger(LocalSyncLimiter.class);
     private static final long LOG_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10);
@@ -124,6 +125,7 @@ public class LocalSyncLimiter implements RateLimiter {
     private final LongSupplier nanoClock;
     private final Cache<BucketKey, State> states;
     private final AtomicLong lastFailureLogNanos;
+    private final LeaseListener leases;
 
     /**
      * @param source     the shared buckets
@@ -136,6 +138,13 @@ public class LocalSyncLimiter implements RateLimiter {
      */
     public LocalSyncLimiter(LeaseSource source, IntSupplier nodeCount, RateLimiter fallback, LeaseSettings settings,
             long maxKeys, Executor background, LongSupplier nanoClock) {
+        this(source, nodeCount, fallback, settings, maxKeys, background, nanoClock, LeaseListener.NONE);
+    }
+
+    /** @param leases told how each attempt to borrow ended */
+    public LocalSyncLimiter(LeaseSource source, IntSupplier nodeCount, RateLimiter fallback, LeaseSettings settings,
+            long maxKeys, Executor background, LongSupplier nanoClock, LeaseListener leases) {
+        this.leases = leases;
         this.source = source;
         this.nodeCount = nodeCount;
         this.fallback = fallback;
@@ -315,12 +324,36 @@ public class LocalSyncLimiter implements RateLimiter {
             } finally {
                 state.lock.unlock();
             }
+            leases.leased(rule, outcome(lease, notSent));
             call.done().complete(lease != null);
         }
         if (refill != null) {
             startRefill(rule, key, params, state, refill);
         }
         return new Reply(lease != null, served);
+    }
+
+    private static LeaseListener.Outcome outcome(Lease lease, boolean notSent) {
+        if (lease == null) {
+            return notSent ? LeaseListener.Outcome.SKIPPED : LeaseListener.Outcome.FAILED;
+        }
+        return lease.granted() > 0 ? LeaseListener.Outcome.GRANTED : LeaseListener.Outcome.NOTHING;
+    }
+
+    /** The borrowed tokens this node could spend right now, key by key. */
+    @Override
+    public void reportHeldState(Report report) {
+        // going through the map view does not count as access, so reporting keeps nothing alive
+        states.asMap().forEach((key, state) -> {
+            long spendable;
+            state.lock.lock();
+            try {
+                spendable = nanoClock.getAsLong() - state.expiresAtNanos < 0 ? state.tokens : 0;
+            } finally {
+                state.lock.unlock();
+            }
+            report.tokens(key.ruleId(), spendable);
+        });
     }
 
     private void record(State state, Lease lease, long now) {

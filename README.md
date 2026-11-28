@@ -17,7 +17,7 @@ records what is built, how to run it, and where the implementation departs from 
 | **3 Rules** | Shared `rules-core`, PostgreSQL schema, admin API, publishing to Redis, gateways loading and following rules and API keys | **Done** (455 tests; live 3-gateway proof with an outage passed) |
 | **4 LOCAL_SYNC** | Token leasing, gateway count, refills and expiry; bound and skew tests | **Done**, without `LOCAL_SYNC` for the leaky bucket, which was skipped (545 tests; live 3-gateway proof, results below) |
 | **5 Resilience** | Circuit breaker, local fallback limits, `failure_mode` | **Done** (594 tests; live 3-gateway proof, results below). Then tuned: Redis command timeout raised from 15 to 200 ms (see "Tuning") |
-| 6 Observability | Micrometer, `/metrics`, Prometheus, Grafana | In progress: steps 1-2 of 5 done (metrics port; requests, services, logins, rules, limit decisions, Redis, breaker) |
+| 6 Observability | Micrometer, `/metrics`, Prometheus, Grafana | In progress: steps 1-3 of 5 done (all the design's metrics, on a port of their own) |
 | 7 Hardening | Load tests, tuning, docs | Not started |
 
 ## Layout
@@ -207,6 +207,12 @@ Prometheus text format at `/metrics` on the metrics port. No other management en
 | `ratelimit_redis_call_seconds` | histogram | `script`, `outcome` (`ok`, `timeout`, `error`) |
 | `ratelimit_circuit_breaker_state` | gauge | `name` (0 closed, 1 open, 2 half open) |
 | `ratelimit_circuit_breaker_openings_total` | counter | `name` |
+| `ratelimit_queue_wait_seconds` | histogram | `rule` |
+| `ratelimit_queue_depth` | gauge | `rule` |
+| `ratelimit_lease_requests_total` | counter | `rule`, `outcome` (`granted`, `nothing`, `failed`, `skipped`) |
+| `ratelimit_sync_lag_seconds` | gauge | `rule` |
+| `ratelimit_active_keys` | gauge | `rule` |
+| `ratelimit_active_tokens` | gauge | `rule` |
 
 Spring Boot's own JVM, process and Tomcat metrics are published too. Histogram buckets run from 1 ms to 10 s, with
 bounds at 3 ms and 10 ms (the design's latency goals).
@@ -234,6 +240,21 @@ bounds at 3 ms and 10 ms (the design's latency goals).
 - `ratelimit_circuit_breaker_openings_total` is **beyond the design**: it counts openings from closed (one per
   outage, however many rounds of trial calls fail). A breaker open for a few seconds can fall between two scrapes of
   the state gauge, but not go uncounted. Neither exists without Redis.
+- `ratelimit_queue_wait_seconds` is the wait each request admitted by a leaky bucket was **told** (0 included), from
+  the Redis queue or the local one; a request that failed open was never queued. `ratelimit_queue_depth` is how many
+  are waiting on this node right now.
+- `ratelimit_lease_requests_total` counts attempts to borrow, background refills included. `nothing` means the shared
+  bucket answered but lent nothing; `skipped` means the breaker was open, so nothing was sent.
+- `ratelimit_sync_lag_seconds` (the design does not define it; agreed): how long borrowing has been failing for a
+  rule, from the first failed or skipped attempt after one that worked; 0 while it works. It returns to 0 after 30 s
+  **without any attempt**: otherwise traffic stopping during an outage would leave it growing for ever, even after
+  Redis recovered.
+- `ratelimit_active_keys` and `ratelimit_active_tokens` count **only state in the node's memory**: tokens borrowed for
+  `LOCAL_SYNC` (expired ones count as 0), local fallback limits, and everything on a gateway without Redis (agreed:
+  `STRICT` state is in Redis, and finding it would mean scanning Redis). So `active_tokens` mixes borrowed tokens
+  with fallback balances, and during an outage a `LOCAL_SYNC` key can count twice. Sliding windows and leaky queues
+  have keys but no tokens. They are counted every 5 s, so can be that far behind, and counting them does not count
+  as using them, so it keeps no idle key alive.
 - Apart from the login failures, a counter's series appears at its first event, so `rate()` and `increase()` in
   Prometheus miss that very first one.
 - `ratelimit_rules_version` is **0** while no published rules have been applied and the gateway's own configuration is
@@ -629,7 +650,7 @@ just-started gateways, and again for the freeze.
   balancer timeout must exceed the longest wait of any leaky rule (up to 60 s).
 - The Lua scripts take time from Redis, so their tests use short real waits and assert bounds; they are timing-based.
 - A failed Redis call is handled by `failure_mode`; an error from anywhere else in the limiter gives the request a 500.
-- No metrics yet for leaky queues, token borrowing or the state a node holds (Phase 6, step 3).
+- Nothing collects or shows the metrics yet: Prometheus and the dashboard are Phase 6, steps 4 and 5.
 - The proxy read timeout covers waiting for response headers, not a stall mid-body. `Location` headers are not rewritten.
 - The path where a client's upload fails mid-request (400, not counted against the upstream) is implemented but untested.
 - Real Tomcat answers TRACE with an empty 405 before the guard filter sees it; the guard's JSON 405 is covered by MockMvc tests only.
@@ -637,8 +658,6 @@ just-started gateways, and again for the freeze.
 
 ## Next: the rest of Phase 6 (observability)
 
-(3) leaky queue, leasing, and state held on the node; (4) Docker Compose with the design's services, Prometheus included; (5) Grafana
-dashboard, proof, and the overhead of metrics. Agreed: `active_tokens` / `active_keys` count only state the gateway
-holds (`STRICT` state lives in Redis and is not scanned); `sync_lag` is how long a node has been unable to borrow
-since a lease call first failed, 0 while borrowing works; the design's optional alerts are left out. The load tests in
+(4) Docker Compose with the design's services, Prometheus included; (5) Grafana
+dashboard, proof, and the overhead of metrics. The design's optional alerts are left out (agreed). The load tests in
 Phase 7 should check the 200 ms command timeout again, ideally on hardware like the deployment's.
