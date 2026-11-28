@@ -1,0 +1,9 @@
+# Loads the dashboards in infra/grafana/dashboards at startup. The file is the source: changes made in the UI
+# cannot be saved over it, so export the JSON and commit it instead.
+apiVersion: 1
+providers:
+  - name: rate-limiter
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

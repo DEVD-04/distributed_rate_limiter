@@ -17,7 +17,7 @@ records what is built, how to run it, and where the implementation departs from 
 | **3 Rules** | Shared `rules-core`, PostgreSQL schema, admin API, publishing to Redis, gateways loading and following rules and API keys | **Done** (455 tests; live 3-gateway proof with an outage passed) |
 | **4 LOCAL_SYNC** | Token leasing, gateway count, refills and expiry; bound and skew tests | **Done**, without `LOCAL_SYNC` for the leaky bucket, which was skipped (545 tests; live 3-gateway proof, results below) |
 | **5 Resilience** | Circuit breaker, local fallback limits, `failure_mode` | **Done** (594 tests; live 3-gateway proof, results below). Then tuned: Redis command timeout raised from 15 to 200 ms (see "Tuning") |
-| 6 Observability | Micrometer, `/metrics`, Prometheus, Grafana | In progress: steps 1-4 of 5 done (all the design's metrics on a port of their own; Docker Compose with Prometheus). The Grafana dashboard is left |
+| **6 Observability** | Micrometer, `/metrics`, Prometheus, Grafana | **Done**: all the design's metrics on a port of their own, Docker Compose, the Grafana dashboard; without the design's optional alerts (628 tests, the 3 skipped being opt-in benchmarks; live proof and overhead results below) |
 | 7 Hardening | Load tests, tuning, docs | Not started |
 
 ## Layout
@@ -52,10 +52,11 @@ Gradle 9.9 (wrapper included), Java 21 via a Gradle toolchain (downloaded on fir
 ./gradlew :gateway:test
 ```
 
-Latency benchmarks are opt-in, and write their results to `gateway/build/benchmarks/`:
+Benchmarks are opt-in, and write their results to `gateway/build/benchmarks/`:
 
 ```
 RUN_BENCHMARKS=1 ./gradlew :gateway:test --tests '*LimiterLatencyBenchmark'
+RUN_BENCHMARKS=1 ./gradlew :gateway:test --tests '*MetricsOverheadBenchmark'
 ```
 
 ## Run everything with Docker Compose
@@ -75,7 +76,7 @@ the build needs the internet but no local Java or Gradle. Only these ports are p
 | `http://localhost:8080` | The API, through the load balancer |
 | `http://localhost:8090` | Admin API (`X-Admin-Token`) |
 | `http://localhost:9090` | Prometheus; it reads each gateway's metrics every 5 s |
-| `http://localhost:3001` | Grafana (user `admin`), with Prometheus already set up as its data source; no dashboard yet |
+| `http://localhost:3001` | Grafana (user `admin`); it opens on the dashboard described below |
 
 Ports can be changed in `.env`. The database starts with the seeded rules and **no API keys**, so create one, then use it:
 
@@ -96,6 +97,24 @@ curl -i -H 'X-API-Key: <the key it printed>' http://localhost:8080/api/images/ca
   published.
 - `POSTGRES_PASSWORD` takes effect when the database is first created. Changing it later needs the password changed
   in PostgreSQL too, or `down -v`, which deletes the rules and keys.
+
+### The dashboard
+
+**Rate limiter** (`infra/grafana/dashboards/rate-limiter.json`) is loaded when Grafana starts. It has every panel the
+design lists, a row of headline numbers, and two additions: `LOCAL_SYNC` borrowing with sync lag, and refused logins.
+The file is the source, and Grafana's UI cannot save over it: to change the dashboard, edit it in Grafana, export the
+JSON and commit that. (Grafana picked up a changed file without a restart.)
+
+Reading it:
+
+- **Rules versions in use** above 1 for more than a few seconds means a gateway is stale; **Rules version, by
+  gateway** shows which one.
+- The decision panels count **limit decisions, not requests**: most requests are decided twice (IP, then user).
+- **Gateway latency includes the downstream service and any leaky-bucket wait.** With more than 1% of requests queued,
+  its p99 is a queue wait. No metric holds the gateway's overhead alone, so the design's 3 ms and 10 ms goals cannot be
+  read off the dashboard; **limiter decision latency** (also a headline number) is the closest.
+- Latency charts use a log scale, so that a warm-up spike or a queue wait does not flatten everything else.
+  Percentiles are estimates from histogram buckets.
 
 ## Run locally
 
@@ -669,6 +688,59 @@ Checked on one laptop (Docker VM with 12 CPUs and about 7 GB), from an empty dat
 Not checked: a gateway killed abruptly or stopped while holding long requests, a run longer than a few minutes, and
 load.
 
+#### The dashboard under load, a rule change and a Redis outage (Phase 6, step 5)
+
+The Compose stack took about 114 requests/s for 6.5 minutes: admitted and over-limit users, a `LOCAL_SYNC` rule, a
+leaky bucket, a `FAIL_CLOSED` rule and a bad API key. The per-IP rule was made very generous, as all requests came from
+one address. Every panel's query, run against Prometheus over the whole period, returned data (and again after the
+panels were adjusted), and the dashboard was checked in headless-browser screenshots. The laptop was short of memory
+(0.4 GB free after the start).
+
+| Event | What the dashboard showed |
+|---|---|
+| `free-images` changed from 10 (1/s) to 100 (20/s) | its drop ratio fell from 83% to 0; rejected decisions from 21/s to 1/s; all 3 gateways went from rules version 18 to 19 |
+| Redis stopped for 60 s | all 3 breakers closed → open (one showed a half-open trial); Redis errors appeared as successful calls fell to 0; decisions without Redis appeared for every rule, about 14,000 in all |
+| the same | about 4.7 responses/s with 5xx, the `FAIL_CLOSED` rule's 503s; sync lag rose to about a minute; fallback keys and tokens appeared in gateway memory |
+| Redis started again | the breakers closed; decisions without Redis and sync lag went back to 0 |
+
+In the first seconds, on just-started services, it also showed limiter p99 near 250 ms and downstream p95 above 1 s.
+The gateway logs had 42 `ERROR` lines, all during the outage, each saying Redis was not connected or the breaker had
+skipped the call. Not shown by this run: a stale gateway (all three applied the change) or a gateway going down.
+
+#### What the metrics cost (Phase 6, step 5)
+
+**Direct measurement** (`MetricsOverheadBenchmark`, two runs): the recording that one admitted, proxied request with
+two `STRICT` checks causes.
+
+| What | Result |
+|---|---|
+| Time, 1 thread | about 2.9–3.3 µs per request (single rounds 2.2–3.8) |
+| Time, 12 threads doing nothing but record (worst contention) | about 6.0–7.4 µs per request on each thread |
+| Memory allocated | about 2.6 KB per request |
+| Building one scrape of the gateway's own metrics, 10 rules | about 1–1.4 ms (22 KB) |
+
+**Whole gateway, with and without.** "Without" is a throwaway copy in which the gateway's own metrics record nothing
+(JVM and web-server metrics stay in both). One gateway, Redis in Docker, one mock; 500 requests/s, each admitted after
+two `STRICT` checks; 30 s warm-up, then 60 s measured; scraped every 5 s; 6 runs of each in two mirrored orders. Every
+measured request got 200, and no breaker opened while measuring. Median of the 6 runs (lowest–highest):
+
+| | With metrics | Without |
+|---|---|---|
+| p50, ms | 4.68 (4.48–4.87) | 4.61 (4.45–4.91) |
+| p95, ms | 5.97 (5.56–6.32) | 6.03 (5.44–7.38) |
+| p99, ms | 10.8 (7.2–17.5) | 10.4 (8.6–13.5) |
+| Gateway CPU per request, µs | 2,178 (2,045–2,298) | 2,192 (2,068–2,216) |
+
+**No difference is visible:** runs of the same kind differ by far more than the two medians do. By the direct
+measurement, 3 µs is about 0.15% of the CPU time a request used. This comparison could not show a difference of a few
+tenths of a millisecond at p50, or of a few ms at p99: after the first 3 runs of each, p99 looked worse with metrics
+(median 15.1 against 9.4 ms), and the next 3 removed the gap. Not measured: higher rates, such as the design's
+2,000–5,000 requests/s, `LOCAL_SYNC`, queued or rejected requests.
+
+In the Linux containers, Prometheus's scrapes took about 16–18 ms (shortly after start, almost no traffic). On
+Windows they took about 100–170 ms, also on an idle gateway and in the copy without metrics, so the gateway's own
+metrics are not the reason; the cause was not investigated.
+
 ## Known limitations
 
 - **The Compose setup is for one machine, not for production.** There is no TLS, Redis has no password, and Redis,
@@ -714,12 +786,16 @@ load.
   balancer timeout must exceed the longest wait of any leaky rule (up to 60 s).
 - The Lua scripts take time from Redis, so their tests use short real waits and assert bounds; they are timing-based.
 - A failed Redis call is handled by `failure_mode`; an error from anywhere else in the limiter gives the request a 500.
-- No dashboard shows the metrics yet (Phase 6, step 5). Prometheus collects them only in the Compose setup.
+- Nothing alerts anyone: the design's optional alerts were left out. Prometheus collects the metrics only in the
+  Compose setup.
+- No test checks the dashboard against the metric names, so renaming a metric would leave a panel empty without a
+  failure. Grafana picks series colours from rule names, so two rules can get similar colours.
 - The proxy read timeout covers waiting for response headers, not a stall mid-body. `Location` headers are not rewritten.
 - The path where a client's upload fails mid-request (400, not counted against the upstream) is implemented but untested.
 - Real Tomcat answers TRACE with an empty 405 before the guard filter sees it; the guard's JSON 405 is covered by MockMvc tests only.
 
-## Next: the rest of Phase 6 (observability)
+## Next: Phase 7 (hardening)
 
-(5) Grafana dashboard, proof, and the overhead of metrics. The design's optional alerts are left out (agreed). The load tests in
-Phase 7 should check the 200 ms command timeout again, ideally on hardware like the deployment's.
+Load tests, tuning and documentation. The load tests should check the 200 ms command timeout again, ideally on hardware
+like the deployment's, and need a way to measure the gateway's overhead alone for the design's latency goals. A dev JWT
+issuer is needed before them.
