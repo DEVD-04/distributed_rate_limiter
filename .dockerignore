@@ -4,6 +4,7 @@
 .vscode
 .idea
 .env
+dev-keys
 **/build
 **/bin
 **/out

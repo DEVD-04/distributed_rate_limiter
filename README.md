@@ -18,7 +18,7 @@ records what is built, how to run it, and where the implementation departs from 
 | **4 LOCAL_SYNC** | Token leasing, gateway count, refills and expiry; bound and skew tests | **Done**, without `LOCAL_SYNC` for the leaky bucket, which was skipped (545 tests; live 3-gateway proof, results below) |
 | **5 Resilience** | Circuit breaker, local fallback limits, `failure_mode` | **Done** (594 tests; live 3-gateway proof, results below). Then tuned: Redis command timeout raised from 15 to 200 ms (see "Tuning") |
 | **6 Observability** | Micrometer, `/metrics`, Prometheus, Grafana | **Done**: all the design's metrics on a port of their own, Docker Compose, the Grafana dashboard; without the design's optional alerts (628 tests, the 3 skipped being opt-in benchmarks; live proof and overhead results below) |
-| 7 Hardening | Load tests, tuning, docs | Not started |
+| 7 Hardening | Load tests, tuning, docs | Only step 1 done: a development token issuer, so that JWT login works in the Compose setup. **No load tests yet**, so the design's load and latency targets are not verified |
 
 ## Layout
 
@@ -62,14 +62,18 @@ RUN_BENCHMARKS=1 ./gradlew :gateway:test --tests '*MetricsOverheadBenchmark'
 ## Run everything with Docker Compose
 
 ```
-cp .env.example .env       # then fill in the three secrets; .env is ignored by git
+cp .env.example .env              # then fill in the three secrets; .env is ignored by git
+java tools/DevToken.java keys     # once: the development key for login tokens (see "Login tokens")
 docker compose up --build --detach --wait
-docker compose down        # stops it; add -v to delete the database too
+docker compose down               # stops it; add -v to delete the database too
 ```
+
+Without the key the gateways do not start: their log says `Cannot read public key`. Create it and run `up` again.
 
 This starts the design's deployment on one machine: nginx as the load balancer, 3 gateways, the policy service, 3 mock
 services (two "image", one "text"), PostgreSQL, Redis, Prometheus and Grafana. The images are built inside Docker, so
-the build needs the internet but no local Java or Gradle. Only these ports are published, **to this machine only**:
+the build needs the internet but no local Java or Gradle (for the key without Java, see below). Only these ports are
+published, **to this machine only**:
 
 | Address | What |
 |---|---|
@@ -97,6 +101,41 @@ curl -i -H 'X-API-Key: <the key it printed>' http://localhost:8080/api/images/ca
   published.
 - `POSTGRES_PASSWORD` takes effect when the database is first created. Changing it later needs the password changed
   in PostgreSQL too, or `down -v`, which deletes the rules and keys.
+
+### Login tokens (JWT)
+
+`tools/DevToken.java` is the design's development token issuer: it makes a key pair and signs RS256 tokens. It is one
+file that needs only a JDK (11 or newer). Run it from the repository's root.
+
+```
+java tools/DevToken.java keys                               # once; writes dev-keys/, which git ignores
+TOKEN=$(java tools/DevToken.java token --user alice --tier pro)
+curl -i -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/images/cat.png
+```
+
+In PowerShell: `$token = java tools/DevToken.java token --user alice --tier pro`, then
+`curl.exe -i -H "Authorization: Bearer $token" http://localhost:8080/api/images/cat.png`. No JDK? Put
+`docker run --rm -v "${PWD}:/work" -w /work eclipse-temurin:21-jdk` before `java ...` (tried in PowerShell).
+
+- `--tier` picks the rules (`free`, `pro`, `enterprise`); `--ttl` is how long the token lasts (`90s`, `15m`, `1h` by
+  default, `7d`). A negative time makes an expired token, to show that it is refused: `--ttl -5m` (the gateway allows
+  30 s of clock difference).
+- Gateways read the key when they start. After replacing it (`keys --force`), restart them:
+  `docker compose restart gateway-1 gateway-2 gateway-3`. Older tokens are then refused.
+- **For development only.** Whoever can read `dev-keys/private.pem` can log in as anyone, in any tier, to a gateway
+  that trusts this key. The gateways are given only the folder `dev-keys/public/`, read-only. A real deployment would
+  remove this key from `infra/gateway/application.yml` and trust its own issuer's.
+
+Checked on the Compose setup:
+
+| Check | Result |
+|---|---|
+| `pro` and `free` tokens | 200, limited by `pro-images` and `free-images`; the mock got `X-User-Id` and `X-Tier` |
+| 30 requests with one token | all 200, 10 through each gateway |
+| Expired; signed with another key; tier edited after signing | all 401, counted as `expired` (1) and `bad_signature` (2) |
+| API key, beside tokens | still 200 |
+| What a gateway container holds | only `dev.pem`, the public key; no private key |
+| After replacing the key and restarting the gateways | old token 401, new token 200, on 3 requests each |
 
 ### The dashboard
 
@@ -151,9 +190,13 @@ curl -H "X-Admin-Token: $POLICY_ADMIN_TOKEN" -H 'Content-Type: application/json'
 
 Mock-service knobs (environment variables): `MOCK_LATENCY_MS`, `MOCK_LATENCY_JITTER_MS`, `MOCK_ERROR_RATE`, `MOCK_ERROR_STATUS`, `MOCK_INSTANCE_ID`.
 
-JWT auth needs a public key in `gateway.auth.jwt.public-keys.<kid>` plus `issuer` and `audience`. There is
-no runnable token issuer yet: tokens are minted only by the test helper `TokenFactory`. Add a small
-dev issuer before load testing.
+JWT auth needs a public key in `gateway.auth.jwt.public-keys.<kid>` plus `issuer` and `audience`. To accept the
+tokens of the development issuer (see "Login tokens"), create its key and add to the gateway's command:
+
+```
+--gateway.auth.jwt.issuer=rate-limiter-dev --gateway.auth.jwt.audience=gateway
+--gateway.auth.jwt.public-keys.dev=file:dev-keys/public/dev.pem
+```
 
 ### Policy service and its database
 
@@ -391,6 +434,9 @@ subject are escaped), and every key has a TTL.
 
 - **JWT:** `kid` is required (no default key). RS256 is pinned before any key lookup; `none`, HS256 and
   other algorithms are rejected. Clients get one generic 401 body; the precise reason is only logged.
+- **The development token issuer is a command**, not a service (the design asks for "a small dev-only token
+  issuer"): nothing extra runs, and no running part holds the private key. The Compose gateways trust its key, which
+  suits a setup meant for one machine only.
 - **Credentials are not forwarded.** `Authorization` and `X-API-Key` are stripped; downstream sees only
   `X-User-Id`, `X-Tier`, `X-Request-Id`, `X-Forwarded-For`, which the gateway always sets itself.
 - **Rule precedence:** subject > tier > path specificity (Spring `PathPattern` ordering) > method > priority >
@@ -796,6 +842,6 @@ metrics are not the reason; the cause was not investigated.
 
 ## Next: Phase 7 (hardening)
 
-Load tests, tuning and documentation. The load tests should check the 200 ms command timeout again, ideally on hardware
-like the deployment's, and need a way to measure the gateway's overhead alone for the design's latency goals. A dev JWT
-issuer is needed before them.
+The development token issuer is done. Not done: load tests, tuning, a final check against the design's test list, and
+tidying the documentation. The load tests should check the 200 ms command timeout again, ideally on hardware like the
+deployment's, and need a way to measure the gateway's overhead alone for the design's latency goals.

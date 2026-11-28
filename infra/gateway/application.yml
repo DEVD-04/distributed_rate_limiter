@@ -1,6 +1,15 @@
-# The gateway's settings that differ inside compose.yaml and are lists, which environment variables express
-# badly. Mounted as ./config/application.yml, which Spring reads over the file in the jar.
+# The gateway's settings that differ inside compose.yaml and are lists or maps, which environment variables
+# express badly. Mounted as ./config/application.yml, which Spring reads over the file in the jar.
 gateway:
+  auth:
+    # Tokens signed by the development issuer, tools/DevToken.java, whose public key compose.yaml mounts here.
+    # Only for development: a real deployment would trust its own issuer's key instead.
+    jwt:
+      issuer: rate-limiter-dev
+      audience: gateway
+      public-keys:
+        dev: file:/app/keys/dev.pem
+
   proxy:
     routes:
       - pattern: /api/images/**

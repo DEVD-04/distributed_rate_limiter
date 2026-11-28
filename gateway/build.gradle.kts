@@ -25,3 +25,10 @@ dependencies {
     // Real Redis in tests, started in Docker.
     testImplementation("org.testcontainers:junit-jupiter")
 }
+
+// DevTokenToolTest reads these from outside the module; without this, changing only one would not rerun the tests.
+tasks.test {
+    inputs.files(rootProject.file("tools/DevToken.java"), rootProject.file("infra/gateway/application.yml"),
+            rootProject.file("compose.yaml"))
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+}

@@ -1,5 +1,6 @@
 # The whole system of the design's deployment section, on one machine:
-#   cp .env.example .env   (then fill it in)
+#   cp .env.example .env            (then fill it in)
+#   java tools/DevToken.java keys   (once: the development key for login tokens)
 #   docker compose up --build
 # Only the load balancer, the admin API, Prometheus and Grafana are published, and only to this machine.
 name: ratelimit
@@ -22,6 +23,9 @@ x-gateway: &gateway
     MANAGEMENT_SERVER_ADDRESS: 0.0.0.0
   volumes:
     - ./infra/gateway/application.yml:/app/config/application.yml:ro
+    # The folder with the public key only: the private one, a level up, never enters a container. A folder rather
+    # than the file, because without keys Docker creates what is missing, and an empty folder does no harm.
+    - ./dev-keys/public:/app/keys:ro
   depends_on:
     redis:
       condition: service_healthy

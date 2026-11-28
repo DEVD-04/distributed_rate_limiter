@@ -24,3 +24,6 @@ data/
 
 # Passwords and tokens for docker compose (.env.example is the template)
 .env
+
+# Keys of the development token issuer (tools/DevToken.java): the private one must never be committed
+dev-keys/

@@ -20,9 +20,10 @@ import java.util.Date;
 import java.util.List;
 
 /**
- * Test-only token minter (the "dev token issuer"). Keys are generated at runtime so no private
- * key is ever committed. Defaults produce a valid token for {@link #ISSUER}/{@link #AUDIENCE};
- * each setter breaks one thing so tests can aim at a single validation rule.
+ * Test-only token minter, able to make the wrong tokens that tests need (the development issuer for
+ * running the system is {@code tools/DevToken.java}). Keys are generated at runtime so no private key
+ * is ever committed. Defaults produce a valid token for {@link #ISSUER}/{@link #AUDIENCE}; each
+ * setter breaks one thing so tests can aim at a single validation rule.
  */
 public final class TokenFactory {
 
