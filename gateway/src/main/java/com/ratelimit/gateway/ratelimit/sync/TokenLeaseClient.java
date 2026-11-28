@@ -102,7 +102,7 @@ public class TokenLeaseClient implements LeaseSource {
         }
         var random = ThreadLocalRandom.current();
         String callId = Long.toHexString(random.nextLong()) + Long.toHexString(random.nextLong());
-        List<Long> result = breaker.call(() -> LEASE.run(connection.get(),
+        List<Long> result = breaker.call(LEASE.name(), () -> LEASE.run(connection.get(),
                 List.of(RedisKeys.of(ruleId, subject, "tb"), RedisKeys.of(ruleId, subject, "ret:" + callId)),
                 Long.toString(params.capacity()),
                 Double.toString(params.refillPerSec()),

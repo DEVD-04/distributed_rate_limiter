@@ -112,7 +112,7 @@ public class NodeRegistry implements AutoCloseable {
     /** One report. Never throws: a periodic task that throws is never run again. */
     void beat() {
         try {
-            List<Long> result = breaker.call(() -> HEARTBEAT.run(
+            List<Long> result = breaker.call(HEARTBEAT.name(), () -> HEARTBEAT.run(
                     connection.get(), List.of(KEY), nodeId, Long.toString(timeout.toMillis())));
             int counted = (int) Math.max(1, result.get(0));
             lastSuccessNanos = System.nanoTime();

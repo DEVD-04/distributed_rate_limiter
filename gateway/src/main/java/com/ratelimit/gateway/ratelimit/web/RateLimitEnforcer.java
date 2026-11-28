@@ -1,6 +1,7 @@
 package com.ratelimit.gateway.ratelimit.web;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.ratelimit.gateway.metrics.GatewayMetrics;
 import com.ratelimit.gateway.ratelimit.api.Decision;
 import com.ratelimit.gateway.ratelimit.api.RateLimiter;
 import com.ratelimit.gateway.ratelimit.api.Reason;
@@ -26,11 +27,13 @@ public class RateLimitEnforcer {
     private final RuleResolver rules;
     private final RateLimiter limiter;
     private final ObjectMapper json;
+    private final GatewayMetrics metrics;
 
-    public RateLimitEnforcer(RuleResolver rules, RateLimiter limiter, ObjectMapper json) {
+    public RateLimitEnforcer(RuleResolver rules, RateLimiter limiter, ObjectMapper json, GatewayMetrics metrics) {
         this.rules = rules;
         this.limiter = limiter;
         this.json = json;
+        this.metrics = metrics;
     }
 
     /**
@@ -39,7 +42,9 @@ public class RateLimitEnforcer {
      */
     public boolean enforce(RuleContext context, HttpServletResponse response) throws IOException {
         ResolvedRule resolved = rules.resolve(context);
+        long start = System.nanoTime();
         Decision decision = limiter.acquire(resolved.rule(), resolved.key(), 1);
+        metrics.decision(resolved.rule(), decision, System.nanoTime() - start);
         String policy = resolved.rule().name();
 
         // set for a 503 too: they replace any an earlier stage set, which would describe a different rule

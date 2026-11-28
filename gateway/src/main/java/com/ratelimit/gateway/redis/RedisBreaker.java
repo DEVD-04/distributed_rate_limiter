@@ -6,6 +6,7 @@ import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig.SlidingWindowType;
 import io.lettuce.core.RedisCommandInterruptedException;
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -29,8 +30,16 @@ public class RedisBreaker {
 
     private final CircuitBreaker breaker; // null: no breaker, every call is made
     private final Duration openFor;
+    private final RedisCallListener listener;
+    private final AtomicLong openings = new AtomicLong();
 
     public RedisBreaker(RedisBreakerProperties settings) {
+        this(settings, RedisCallListener.NONE);
+    }
+
+    /** @param listener told about each script call that is made */
+    public RedisBreaker(RedisBreakerProperties settings, RedisCallListener listener) {
+        this.listener = listener;
         this.openFor = settings.openFor();
         this.breaker = CircuitBreaker.of("redis", CircuitBreakerConfig.custom()
                 .slidingWindowType(SlidingWindowType.COUNT_BASED)
@@ -46,6 +55,7 @@ public class RedisBreaker {
             var change = event.getStateTransition();
             // once per outage at the start and the end; the open / half-open rounds in between are detail
             if (change == CircuitBreaker.StateTransition.CLOSED_TO_OPEN) {
+                openings.incrementAndGet();
                 log.warn("Redis circuit breaker opened: too many calls failed. Not calling Redis; trying again in {} ms",
                         settings.openFor().toMillis());
             } else if (event.getStateTransition().getToState() == CircuitBreaker.State.CLOSED) {
@@ -59,6 +69,7 @@ public class RedisBreaker {
     private RedisBreaker() {
         this.breaker = null;
         this.openFor = Duration.ZERO;
+        this.listener = RedisCallListener.NONE;
     }
 
     /** Makes every call: for tests of the things that use a breaker. */
@@ -81,6 +92,41 @@ public class RedisBreaker {
         } catch (CallNotPermittedException e) {
             throw new RedisSkippedException();
         }
+    }
+
+    /** {@link #call(Supplier)} for a script, reporting it to the listener if it is made. */
+    public <T> T call(String script, Supplier<T> redisCall) {
+        return call(() -> {
+            long start = System.nanoTime();
+            try {
+                T result = redisCall.get();
+                listener.called(script, null, System.nanoTime() - start);
+                return result;
+            } catch (RuntimeException e) {
+                listener.called(script, e, System.nanoTime() - start);
+                throw e;
+            }
+        });
+    }
+
+    /** 0 closed (calls are made), 1 open (they are skipped), 2 half open (a few are tried). */
+    public int stateCode() {
+        if (breaker == null) {
+            return 0;
+        }
+        return switch (breaker.getState()) {
+            case OPEN, FORCED_OPEN -> 1;
+            case HALF_OPEN -> 2;
+            case CLOSED, DISABLED, METRICS_ONLY -> 0;
+        };
+    }
+
+    /**
+     * How many times it has opened from closed. A new outage counts once, however many rounds of trial
+     * calls fail while it lasts.
+     */
+    public long openings() {
+        return openings.get();
     }
 
     /**

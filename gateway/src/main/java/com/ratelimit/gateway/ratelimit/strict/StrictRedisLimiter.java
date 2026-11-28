@@ -253,7 +253,7 @@ public class StrictRedisLimiter implements RateLimiter {
     /** @return the script result, or {@code null} if Redis could not be reached (already logged) */
     private List<Long> run(Rule rule, LuaScript script, List<String> keys, String... args) {
         try {
-            return breaker.call(() -> script.run(connection.get(), keys, args));
+            return breaker.call(script.name(), () -> script.run(connection.get(), keys, args));
         } catch (RuntimeException e) {
             logFailure(rule, e);
             return null;

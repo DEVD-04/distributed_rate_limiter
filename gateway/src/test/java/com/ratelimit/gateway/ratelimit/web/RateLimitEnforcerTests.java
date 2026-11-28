@@ -3,6 +3,8 @@ package com.ratelimit.gateway.ratelimit.web;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.ratelimit.gateway.metrics.GatewayMetrics;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import com.ratelimit.gateway.ratelimit.api.Decision;
 import com.ratelimit.gateway.ratelimit.api.RateLimiter;
 import com.ratelimit.rules.RuleContext;
@@ -17,7 +19,8 @@ class RateLimitEnforcerTests {
 
     private static MockHttpServletResponse enforce(Decision decision, boolean expectedProceed) throws Exception {
         RateLimiter limiter = (rule, key, cost) -> decision;
-        RateLimitEnforcer enforcer = new RateLimitEnforcer(RuleSet.of(1, List.of()), limiter, new ObjectMapper());
+        RateLimitEnforcer enforcer = new RateLimitEnforcer(RuleSet.of(1, List.of()), limiter, new ObjectMapper(),
+                new GatewayMetrics(new SimpleMeterRegistry()));
         MockHttpServletResponse response = new MockHttpServletResponse();
         assertThat(enforcer.enforce(CONTEXT, response)).isEqualTo(expectedProceed);
         return response;

@@ -1,5 +1,6 @@
 package com.ratelimit.gateway.ratelimit.web;
 
+import com.ratelimit.gateway.metrics.GatewayMetrics;
 import com.ratelimit.gateway.ratelimit.FailureModeLimiter;
 import com.ratelimit.gateway.ratelimit.RateLimiterRouter;
 import com.ratelimit.gateway.ratelimit.api.RateLimiter;
@@ -37,7 +38,7 @@ public class RateLimitConfig {
     @Bean
     RateLimiter rateLimiter(RulesProperties properties, LiveRuleResolver rules, ObjectProvider<RedisConnector> redis,
             ObjectProvider<NodeRegistry> nodes, ObjectProvider<RedisBreaker> breakers,
-            LeaseProperties leaseProperties) {
+            ObjectProvider<GatewayMetrics> metrics, LeaseProperties leaseProperties) {
         RedisConnector connector = redis.getIfAvailable();
 
         List<String> problems = RateLimiterRouter.unservable(rules.configured().rules(), connector != null);
@@ -54,8 +55,10 @@ public class RateLimitConfig {
         NodeRegistry registry = nodes.getObject();
         var waiting = new Semaphore(properties.maxWaiting()); // leaky-bucket requests held, by whichever limiter
         // decides what Redis cannot be used for, for both modes, by the rule's failure_mode
+        GatewayMetrics counters = metrics.getIfAvailable(); // absent only where a test builds this alone
         var onFailure = new FailureModeLimiter(
-                new LocalShareLimiter(registry::nodeCount, properties.maxKeys(), waiting), breaker::retryAfter);
+                new LocalShareLimiter(registry::nodeCount, properties.maxKeys(), waiting), breaker::retryAfter,
+                counters == null ? rule -> { } : counters::fallback);
         var localSync = new LocalSyncLimiter(
                 new TokenLeaseClient(connector::connection, breaker),
                 registry::nodeCount,

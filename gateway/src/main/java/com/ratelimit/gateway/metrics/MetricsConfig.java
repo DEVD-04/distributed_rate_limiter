@@ -1,8 +1,11 @@
 package com.ratelimit.gateway.metrics;
 
+import com.ratelimit.gateway.redis.RedisBreaker;
 import com.ratelimit.gateway.rules.LiveRuleResolver;
+import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.binder.MeterBinder;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -20,6 +23,22 @@ public class MetricsConfig {
                 .builder("ratelimit.rules.version", rules, MetricsConfig::publishedVersion)
                 .description("Version of the published rules in force; 0 while only the local configuration is")
                 .register(registry);
+    }
+
+    /** Only with Redis, which is all the breaker guards. */
+    @Bean
+    MeterBinder circuitBreakerMetrics(ObjectProvider<RedisBreaker> breakers) {
+        return registry -> breakers.ifAvailable(breaker -> {
+            Gauge.builder("ratelimit.circuit.breaker.state", breaker, RedisBreaker::stateCode)
+                    .description("0 closed (Redis is called), 1 open (calls are skipped), 2 half open (a few are tried)")
+                    .tag("name", "redis")
+                    .register(registry);
+            // beyond the design: a breaker open for a few seconds can fall between two scrapes of the state
+            FunctionCounter.builder("ratelimit.circuit.breaker.openings", breaker, RedisBreaker::openings)
+                    .description("Times the breaker opened from closed")
+                    .tag("name", "redis")
+                    .register(registry);
+        });
     }
 
     private static double publishedVersion(LiveRuleResolver rules) {

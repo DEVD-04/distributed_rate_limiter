@@ -7,6 +7,7 @@ import com.ratelimit.rules.Rule;
 import com.ratelimit.rules.SlidingWindowParams;
 import com.ratelimit.rules.TokenBucketParams;
 import java.time.Duration;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,14 +29,21 @@ public class FailureModeLimiter implements RateLimiter {
 
     private final RateLimiter localShare;
     private final Supplier<Duration> retryAfter;
+    private final Consumer<Rule> decided;
 
     /**
      * @param localShare limits a request to this node's share, for {@code LOCAL_FALLBACK}
      * @param retryAfter what to tell a client refused by {@code FAIL_CLOSED} to wait
      */
     public FailureModeLimiter(RateLimiter localShare, Supplier<Duration> retryAfter) {
+        this(localShare, retryAfter, rule -> { });
+    }
+
+    /** @param decided told the rule of each request decided here, for metrics */
+    public FailureModeLimiter(RateLimiter localShare, Supplier<Duration> retryAfter, Consumer<Rule> decided) {
         this.localShare = localShare;
         this.retryAfter = retryAfter;
+        this.decided = decided;
     }
 
     /** Lets everything through, whatever the rule says: for tests of the limiters that hand requests here. */
@@ -50,6 +58,7 @@ public class FailureModeLimiter implements RateLimiter {
             case FAIL_CLOSED -> Decision.failedClosed(limitOf(rule), Math.max(1, retryAfter.get().toMillis()));
             case LOCAL_FALLBACK -> localShare.acquire(rule, key, cost);
         };
+        decided.accept(rule);
         // off by default; one line per request when turned on, to see what happened during an outage
         log.debug("Without Redis, rule '{}' ({}): {}", rule.name(), rule.failureMode(), decision.reason());
         return decision;

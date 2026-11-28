@@ -117,8 +117,8 @@ class GatewayMetricsTests {
         return response.body();
     }
 
-    /** The value of the series with this name and exactly these labels among its own; 0 if there is none. */
-    private static double value(String scrape, String name, String... labels) {
+    /** The value of the first series with this name that has all these among its labels; 0 if there is none. */
+    static double value(String scrape, String name, String... labels) {
         for (String line : scrape.split("\n")) {
             if (!line.startsWith(name + "{") && !line.startsWith(name + " ")) {
                 continue;
@@ -328,8 +328,8 @@ class GatewayMetricsTests {
         while (labels.find()) {
             Matcher name = Pattern.compile("(\\w+)=").matcher(labels.group(1));
             while (name.find()) {
-                assertThat(name.group(1))
-                        .isIn("route", "status_class", "service", "outcome", "reason", "le");
+                assertThat(name.group(1)).isIn("route", "status_class", "service", "outcome", "reason", "le",
+                        "rule", "decision", "mode", "failure_mode", "script", "name");
             }
         }
     }

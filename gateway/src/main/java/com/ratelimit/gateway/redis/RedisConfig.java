@@ -7,6 +7,7 @@ import io.lettuce.core.SocketOptions;
 import io.lettuce.core.resource.ClientResources;
 import io.lettuce.core.resource.Delay;
 import java.time.Duration;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -44,8 +45,8 @@ public class RedisConfig {
     }
 
     @Bean
-    RedisBreaker redisBreaker(RedisBreakerProperties properties) {
-        return new RedisBreaker(properties);
+    RedisBreaker redisBreaker(RedisBreakerProperties properties, ObjectProvider<RedisCallListener> listener) {
+        return new RedisBreaker(properties, listener.getIfAvailable(() -> RedisCallListener.NONE));
     }
 
     @Bean(destroyMethod = "close")
