@@ -17,7 +17,7 @@ records what is built, how to run it, and where the implementation departs from 
 | **3 Rules** | Shared `rules-core`, PostgreSQL schema, admin API, publishing to Redis, gateways loading and following rules and API keys | **Done** (455 tests; live 3-gateway proof with an outage passed) |
 | **4 LOCAL_SYNC** | Token leasing, gateway count, refills and expiry; bound and skew tests | **Done**, without `LOCAL_SYNC` for the leaky bucket, which was skipped (545 tests; live 3-gateway proof, results below) |
 | **5 Resilience** | Circuit breaker, local fallback limits, `failure_mode` | **Done** (594 tests; live 3-gateway proof, results below). Then tuned: Redis command timeout raised from 15 to 200 ms (see "Tuning") |
-| 6 Observability | Micrometer, `/metrics`, Prometheus, Grafana | Not started |
+| 6 Observability | Micrometer, `/metrics`, Prometheus, Grafana | In progress: step 1 of 5 done (metrics port; requests, services, logins, rules version) |
 | 7 Hardening | Load tests, tuning, docs | Not started |
 
 ## Layout
@@ -25,7 +25,7 @@ records what is built, how to run it, and where the implementation departs from 
 | Module | Port | Purpose |
 |---|---|---|
 | `rules-core` | library | Rule model, parameter validation and precedence matching (`com.ratelimit.rules`), shared so the policy service validates exactly what the gateway applies |
-| `gateway` | 8080 | Filters, auth, rate limiting, proxy |
+| `gateway` | 8080, metrics 9464 | Filters, auth, rate limiting, proxy |
 | `mock-service` | 8081… | Downstream stand-in with configurable latency / error rate |
 | `policy-service` | 8090 | Admin API for rules and API keys, backed by PostgreSQL (Flyway); publishes the configuration to Redis |
 
@@ -78,8 +78,9 @@ curl -i -H 'X-API-Key: my-secret-key' http://localhost:8080/api/images/cat.png
 ```
 
 Leave out `--gateway.redis.url` to run everything in memory. To run several gateways against the same
-Redis, give each its own `--server.port`, and, if they share a working directory, its own
-`--gateway.ratelimit.snapshot-file`.
+Redis, give each its own `--server.port` and `--management.server.port` (the metrics port; a second gateway on the
+same one does not start), and, if they share a working directory, its own `--gateway.ratelimit.snapshot-file`.
+Metrics are at `http://localhost:9464/metrics`.
 
 **With the policy service running** (below), its published configuration replaces the rules *and the API keys*
 in a gateway's own configuration, so the `my-secret-key` above stops working. Create keys through the admin
@@ -187,6 +188,36 @@ Gateways load the configuration from Redis, never from PostgreSQL.
 - `gateway.ratelimit.max-keys` (in-memory buckets and borrowed-token states held, default 100,000) and `max-waiting` (leaky-bucket requests one
   node may hold waiting at once, default 10,000).
 - `gateway.proxy.*`: routes (path pattern → service → instances), timeouts, ejection threshold and cooldown.
+- `management.server.port` (9464) and `management.server.address` (127.0.0.1): where `/metrics` is served; see
+  "Metrics".
+
+### Metrics
+
+Prometheus text format at `/metrics` on the metrics port. No other management endpoint is exposed. So far:
+
+| Metric | Type | Labels |
+|---|---|---|
+| `gateway_request_seconds` | histogram | `route`, `status_class` (`2xx` … `5xx`, or `aborted`) |
+| `gateway_upstream_seconds` | histogram | `service`, `outcome` (`ok`, `server_error`, `timeout`, `unreachable`, `failed`) |
+| `gateway_auth_failures_total` | counter | `reason` (the fixed list of authentication failures) |
+| `ratelimit_rules_version` | gauge | none |
+
+Spring Boot's own JVM, process and Tomcat metrics are published too. Histogram buckets run from 1 ms to 10 s, with
+bounds at 3 ms and 10 ms (the design's latency goals).
+
+- **A port of its own** (the design fixes only the path; agreed): the metrics name rules and services and show
+  traffic volumes, and on the API port they would have to skip authentication and rate limiting. By default only
+  the same machine can reach it; in a container network set `MANAGEMENT_SERVER_ADDRESS=0.0.0.0` and do not publish
+  the port.
+- **Labels never come from clients**: routes are the configured patterns (`unmatched` otherwise), never paths; no user
+  id, API key or address. Spring's `http.server.requests` is turned off because its labels go beyond the design's list.
+- `gateway_request_seconds` covers every request the gateway's filters see, including refused ones (401, 429, 503,
+  400). Requests the web server rejects before any filter, such as a path with an encoded slash, are **not counted**.
+  A request ending in an exception (a service breaking off mid-body, a client going away) is `aborted`.
+- `gateway_upstream_seconds` is per attempt (a retried request counts twice), from sending until the response headers
+  arrive; streaming the body is left out, as it also depends on how fast the client reads.
+- `ratelimit_rules_version` is **0** while no published rules have been applied and the gateway's own configuration is
+  in force, so such a node cannot look up to date.
 
 ### Where a gateway's rules come from
 
@@ -578,14 +609,17 @@ just-started gateways, and again for the freeze.
   balancer timeout must exceed the longest wait of any leaky rule (up to 60 s).
 - The Lua scripts take time from Redis, so their tests use short real waits and assert bounds; they are timing-based.
 - A failed Redis call is handled by `failure_mode`; an error from anywhere else in the limiter gives the request a 500.
-- No metrics yet; failures are only logged.
+- No metrics yet for limit decisions, Redis calls or the circuit breaker (Phase 6, step 2).
 - The proxy read timeout covers waiting for response headers, not a stall mid-body. `Location` headers are not rewritten.
 - The path where a client's upload fails mid-request (400, not counted against the upstream) is implemented but untested.
 - Real Tomcat answers TRACE with an empty 405 before the guard filter sees it; the guard's JSON 405 is covered by MockMvc tests only.
 - No `docker-compose.yml` yet; it arrives with the later phases (Postgres, policy service, Prometheus, Grafana).
 
-## Next: Phase 6 (observability)
+## Next: the rest of Phase 6 (observability)
 
-Micrometer metrics on `/metrics` (the design's list, including every decision made without Redis and the breaker's
-state), Prometheus and a Grafana dashboard. They would also show how often breakers open in real traffic. The load
-tests in Phase 7 should check the 200 ms command timeout again, ideally on hardware like the deployment's.
+(2) limit decisions, decision time, Redis call time, breaker state and decisions made without Redis; (3) leaky queue,
+leasing, and state held on the node; (4) Docker Compose with the design's services, Prometheus included; (5) Grafana
+dashboard, proof, and the overhead of metrics. Agreed: `active_tokens` / `active_keys` count only state the gateway
+holds (`STRICT` state lives in Redis and is not scanned); `sync_lag` is how long a node has been unable to borrow
+since a lease call first failed, 0 while borrowing works; the design's optional alerts are left out. The load tests in
+Phase 7 should check the 200 ms command timeout again, ideally on hardware like the deployment's.

@@ -1,6 +1,7 @@
 package com.ratelimit.gateway.auth;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.ratelimit.gateway.metrics.GatewayMetrics;
 import com.ratelimit.gateway.web.RequestContext;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -38,14 +39,16 @@ public class AuthFilter extends OncePerRequestFilter {
     private final ApiKeyStore apiKeys;
     private final List<String> publicPaths;
     private final ObjectMapper json;
+    private final GatewayMetrics metrics;
     private final AntPathMatcher matcher = new AntPathMatcher();
 
     public AuthFilter(JwtValidator jwtValidator, ApiKeyStore apiKeys, AuthProperties properties,
-            ObjectMapper json) {
+            ObjectMapper json, GatewayMetrics metrics) {
         this.jwtValidator = jwtValidator;
         this.apiKeys = apiKeys;
         this.publicPaths = properties.publicPaths();
         this.json = json;
+        this.metrics = metrics;
     }
 
     @Override
@@ -61,6 +64,7 @@ public class AuthFilter extends OncePerRequestFilter {
             Identity.attachTo(request, authenticate(request));
         } catch (AuthException e) {
             log.warn("Authentication failed: {}", e.getMessage());
+            metrics.authFailure(e.reason());
             reject(request, response);
             return;
         }

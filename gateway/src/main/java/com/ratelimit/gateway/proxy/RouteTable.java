@@ -77,10 +77,19 @@ public final class RouteTable {
     }
 
     public Optional<UpstreamPool> find(String path) {
+        return match(path).map(Route::pool);
+    }
+
+    /** The configured pattern of the route a path takes, e.g. {@code /api/images/**}. */
+    public Optional<String> patternFor(String path) {
+        return match(path).map(route -> route.pattern().getPatternString());
+    }
+
+    private Optional<Route> match(String path) {
         PathContainer container = PathContainer.parsePath(path);
         for (Route route : routes) {
             if (route.pattern().matches(container)) {
-                return Optional.of(route.pool());
+                return Optional.of(route);
             }
         }
         return Optional.empty();

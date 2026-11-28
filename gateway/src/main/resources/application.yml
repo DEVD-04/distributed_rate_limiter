@@ -8,6 +8,28 @@ spring:
 server:
   port: 8080
 
+# Metrics for Prometheus, at /metrics on a port of their own, so they are not published with the API: they
+# name rules and services and show traffic volumes. Only this machine can reach it unless the address is
+# widened (MANAGEMENT_SERVER_ADDRESS=0.0.0.0 inside a container network). Gateways on one machine need
+# different ports (MANAGEMENT_SERVER_PORT). No other management endpoint is exposed.
+management:
+  server:
+    port: 9464
+    address: 127.0.0.1
+  endpoints:
+    web:
+      base-path: /
+      path-mapping:
+        prometheus: metrics
+      exposure:
+        include: prometheus
+      discovery:
+        enabled: false
+  metrics:
+    enable:
+      # replaced by gateway_request_seconds, whose labels are the ones allowed
+      http.server.requests: false
+
 gateway:
   # With Redis configured: once at least failure-rate-threshold percent of the latest `window` Redis calls have
   # failed (a call fails after gateway.redis.command-timeout), the gateway stops calling Redis for open-for, then

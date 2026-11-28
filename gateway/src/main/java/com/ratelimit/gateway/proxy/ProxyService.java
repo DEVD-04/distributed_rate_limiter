@@ -1,6 +1,8 @@
 package com.ratelimit.gateway.proxy;
 
 import com.ratelimit.gateway.auth.Identity;
+import com.ratelimit.gateway.metrics.GatewayMetrics;
+import com.ratelimit.gateway.metrics.GatewayMetrics.UpstreamOutcome;
 import com.ratelimit.gateway.proxy.UpstreamPool.Upstream;
 import com.ratelimit.gateway.web.ErrorResponses;
 import com.ratelimit.gateway.web.RequestContext;
@@ -52,12 +54,15 @@ public class ProxyService {
     private final HttpClient client;
     private final Duration readTimeout;
     private final ErrorResponses errors;
+    private final GatewayMetrics metrics;
 
-    public ProxyService(RouteTable routes, HttpClient client, ProxyProperties properties, ErrorResponses errors) {
+    public ProxyService(RouteTable routes, HttpClient client, ProxyProperties properties, ErrorResponses errors,
+            GatewayMetrics metrics) {
         this.routes = routes;
         this.client = client;
         this.readTimeout = properties.readTimeout();
         this.errors = errors;
+        this.metrics = metrics;
     }
 
     public void forward(HttpServletRequest request, HttpServletResponse response) throws IOException {
@@ -86,9 +91,13 @@ public class ProxyService {
             }
 
             HttpResponse<InputStream> inbound;
+            long sent = System.nanoTime();
             try {
+                // returns once the response headers arrive, so the time measured excludes streaming the body,
+                // which also depends on how fast the client reads it
                 inbound = client.send(outbound, HttpResponse.BodyHandlers.ofInputStream());
             } catch (HttpConnectTimeoutException e) {
+                measure(pool, UpstreamOutcome.TIMEOUT, sent);
                 pool.recordFailure(upstream);
                 if (attempt < maxAttempts) {
                     continue;
@@ -97,11 +106,13 @@ public class ProxyService {
                 errors.write(request, response, 504, "gateway_timeout", "The upstream service timed out.");
                 return;
             } catch (HttpTimeoutException e) {
+                measure(pool, UpstreamOutcome.TIMEOUT, sent);
                 pool.recordFailure(upstream);
                 log.warn("Upstream {} ({}) response timeout", pool.service(), upstream);
                 errors.write(request, response, 504, "gateway_timeout", "The upstream service timed out.");
                 return;
             } catch (ConnectException e) {
+                measure(pool, UpstreamOutcome.UNREACHABLE, sent);
                 pool.recordFailure(upstream);
                 if (attempt < maxAttempts) {
                     continue;
@@ -114,6 +125,7 @@ public class ProxyService {
                     errors.write(request, response, 400, "bad_request", "The request body could not be read.");
                     return;
                 }
+                measure(pool, UpstreamOutcome.FAILED, sent);
                 pool.recordFailure(upstream);
                 log.warn("Upstream {} ({}) I/O error: {}", pool.service(), upstream, e.toString());
                 errors.write(request, response, 502, "bad_gateway", "The upstream service failed.");
@@ -124,9 +136,14 @@ public class ProxyService {
                 return;
             }
 
+            measure(pool, inbound.statusCode() >= 500 ? UpstreamOutcome.SERVER_ERROR : UpstreamOutcome.OK, sent);
             relay(response, pool, upstream, inbound);
             return;
         }
+    }
+
+    private void measure(UpstreamPool pool, UpstreamOutcome outcome, long sentNanos) {
+        metrics.upstream(pool.service(), outcome, System.nanoTime() - sentNanos);
     }
 
     private HttpRequest buildRequest(HttpServletRequest request, Upstream upstream, TrackingInputStream body) {
