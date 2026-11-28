@@ -67,8 +67,8 @@ class RedisConfigTests {
     }
 
     @Test
-    void theDefaultCommandTimeoutIsFifteenMilliseconds() {
-        runner.run(ctx -> assertThat(ctx.getBean(RedisProperties.class).commandTimeout().toMillis()).isEqualTo(15));
+    void theDefaultCommandTimeoutIsTwoHundredMilliseconds() {
+        runner.run(ctx -> assertThat(ctx.getBean(RedisProperties.class).commandTimeout().toMillis()).isEqualTo(200));
     }
 
     @Test

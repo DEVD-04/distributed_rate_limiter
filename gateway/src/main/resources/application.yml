@@ -13,6 +13,9 @@ gateway:
   # failed (a call fails after gateway.redis.command-timeout), the gateway stops calling Redis for open-for, then
   # lets `probes` calls through to decide whether to resume.
   redis:
+    # The design says 15ms. In load tests that opened the breaker during ordinary bursts with Redis healthy; 200ms
+    # did not. The price: when Redis freezes, a request can wait twice this until the breaker opens.
+    command-timeout: 200ms
     breaker:
       window: 20
       failure-rate-threshold: 50

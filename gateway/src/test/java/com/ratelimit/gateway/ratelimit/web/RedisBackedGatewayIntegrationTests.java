@@ -88,8 +88,8 @@ class RedisBackedGatewayIntegrationTests {
     @DynamicPropertySource
     static void configure(DynamicPropertyRegistry registry) {
         registry.add("gateway.redis.url", () -> "redis://" + REDIS.getHost() + ":" + REDIS.getMappedPort(6379));
-        // these tests are about limiting: on a busy machine a call over the 15 ms default would be decided
-        // by the failure_mode instead, from a local bucket that starts empty
+        // these tests are about limiting: on a busy machine a call over the timeout would be decided by the
+        // failure_mode instead, from a local bucket that starts empty, so the timeout is generous
         registry.add("gateway.redis.command-timeout", () -> "500ms");
         registry.add("gateway.auth.jwt.issuer", () -> TokenFactory.ISSUER);
         registry.add("gateway.auth.jwt.audience", () -> TokenFactory.AUDIENCE);

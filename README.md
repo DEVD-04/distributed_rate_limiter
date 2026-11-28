@@ -16,7 +16,7 @@ records what is built, how to run it, and where the implementation departs from 
 | **2 STRICT mode** | Lettuce, Lua scripts for all three algorithms, exact limits across nodes, router, atomicity proof | **Done** (335 tests; live 3-node run passed) |
 | **3 Rules** | Shared `rules-core`, PostgreSQL schema, admin API, publishing to Redis, gateways loading and following rules and API keys | **Done** (455 tests; live 3-gateway proof with an outage passed) |
 | **4 LOCAL_SYNC** | Token leasing, gateway count, refills and expiry; bound and skew tests | **Done**, without `LOCAL_SYNC` for the leaky bucket, which was skipped (545 tests; live 3-gateway proof, results below) |
-| **5 Resilience** | Circuit breaker, local fallback limits, `failure_mode` | **Done** (594 tests; live 3-gateway proof, results below). Open: the breaker opens too easily on a healthy Redis (see limitations) |
+| **5 Resilience** | Circuit breaker, local fallback limits, `failure_mode` | **Done** (594 tests; live 3-gateway proof, results below). Then tuned: Redis command timeout raised from 15 to 200 ms (see "Tuning") |
 | 6 Observability | Micrometer, `/metrics`, Prometheus, Grafana | Not started |
 | 7 Hardening | Load tests, tuning, docs | Not started |
 
@@ -167,7 +167,7 @@ Gateways load the configuration from Redis, never from PostgreSQL.
 - `gateway.trusted-proxies`: IPs / CIDRs whose `X-Forwarded-For` is believed. **Empty by default = trust nobody.**
 - `gateway.auth.*`: JWT keys (by `kid`), issuer, audience, leeway; static API keys (used only while no published
   configuration is in force, see below); `public-paths` that skip auth.
-- `gateway.redis.*`: `url` (empty = no Redis), `command-timeout` (15 ms), `connect-timeout` (1 s).
+- `gateway.redis.*`: `url` (empty = no Redis), `command-timeout` (200 ms; the design says 15 ms, see "Decisions"), `connect-timeout` (1 s).
 - `gateway.redis.breaker.*`: `window` (20), `failure-rate-threshold` (50 %), `open-for` (5 s), `probes` (3); see
   "Circuit breaker" under "Decisions".
 - `gateway.cluster.*` (with Redis): each node reports itself to the sorted set `rl:nodes` every `heartbeat-interval`
@@ -299,7 +299,7 @@ subject are escaped), and every key has a TTL.
   spent for two horizons after the latest grant, and are given back with the key's next call from that node (as
   designed: if there is none, they are lost until the bucket refills). A late reply cannot renew expired tokens.
 - **A returned token is counted once, even if the call runs twice.** The Redis client library sends a call again if the
-  connection breaks before the reply and returns while the call is still pending. With the default 15 ms command
+  connection breaks before the reply and returns while the call is still pending. With the default 200 ms command
   timeout the call gives up first (it reconnects after 1 s), but with a 5 s timeout a test saw it run twice and credit
   5 returned tokens as 10, which would let the cluster exceed the limit. The script therefore marks each return with an
   id unique to the call (a key that lives 60 s). Borrowing twice needs no guard: the first grant is simply lost.
@@ -311,9 +311,13 @@ subject are escaped), and every key has a TTL.
   rule's `failure_mode`; after that the mode applies.
 - **`LOCAL_SYNC` for the leaky bucket (design 6.3) is not built**, by choice. The design's version, each node releasing
   at 1/N of the rate, is only approximate. The policy service and the gateway refuse such a rule; use `STRICT`.
+- **Redis command timeout 200 ms** (the design says 15 ms). With 15 ms, the circuit breaker opened in ordinary bursts
+  and at startup although Redis was healthy, and each rule's `failure_mode` then applied (`FAIL_CLOSED`: 503). In
+  load tests, only a longer timeout made a large difference (see "Tuning"). The healthy path is unaffected; the price
+  is longer waits while Redis is frozen or slow.
 - **Circuit breaker** (Resilience4j, design's settings): one per gateway, around limit checks, token borrowing and
   heartbeats, which fail together. When at least half of the latest 20 calls failed it opens, and calls are skipped at
-  once, with no 15 ms wait and no load on Redis; after 5 s, 3 trial calls decide. Loading rules is not behind it, so
+  once, with no waiting for a timeout and no load on Redis; after 5 s, 3 trial calls decide. Loading rules is not behind it, so
   rules are re-read regardless. Nothing runs on a timer: a trial happens at the first call after the wait, and the
   heartbeat's call each second lets a gateway with no traffic recover. While it is open no heartbeats are sent, so a
   node whose breaker stays open past the node timeout drops out of the others' count. A skipped call certainly never
@@ -349,6 +353,8 @@ subject are escaped), and every key has a TTL.
 ## What was measured
 
 All on one Windows laptop with Redis in Docker Desktop's VM, so the numbers are indicative, not a production benchmark.
+Everything here was measured with the design's 15 ms Redis command timeout, the default until after Phase 5, except
+where "Tuning" gives another.
 
 - **Exactness across nodes (automated):** 3 limiter instances (own Redis connections) × 200 threads, one key: the token
   bucket admits exactly its capacity, the sliding window exactly its limit, 20 keys each exactly their own limit, and
@@ -479,14 +485,69 @@ So at startup the breaker leaves **more** requests undecided, and for longer. In
 with it (about 5–7 ms against 140–470 ms). (`STRICT` runs used `FAIL_OPEN` and `LOCAL_SYNC` runs `FAIL_CLOSED`, so that
 an undecided request can be told apart.)
 
+#### Tuning the breaker and timeout (after Phase 5)
+
+Same laptop and setup. Every variant is a gateway startup setting, so no code changed. The bursts are the same as above,
+all `STRICT` with `FAIL_CLOSED`, so that each request Redis did not decide is a 503; six per variant (two runs, order
+rotated). Two sessions, each with the current settings as a control. In the frozen-Redis column, latency is for the
+first 2 s after the freeze, before the breakers have opened.
+
+| Session | Variant | Bursts that opened a breaker | Undecided in bursts, of 4,800 | In the next 6 s, of 5,400 | Frozen: p99 |
+|---|---|---|---|---|---|
+| 1 | 15 ms, the default then (20 calls; open 5 s) | 6 of 6 | 2,735 | 3,285 | 45–54 ms |
+| 1 | timeout 50 ms | 5 of 6 | 1,786 | 2,433 | 126–129 ms |
+| 1 | window of 100 calls | 5 of 6 | 2,326 | 2,822 | 63–65 ms |
+| 1 | open for 1 s | 6 of 6 | 3,979 | 574 | 52–58 ms |
+| 2 | 15 ms | 6 of 6 | 3,315 | 3,747 | 55–59 ms |
+| 2 | timeout 100 ms | 1 of 6 | 246 | 240 | 220–225 ms |
+| 2 | timeout 200 ms | **0 of 6** | **0** | **0** | 417–419 ms |
+
+- Individual bursts vary a lot (40–714 undecided with the current settings in session 1), so small differences between
+  the session 1 variants mean little.
+- Opening for only 1 s shortens the damage after a burst but fixes nothing: it opened more often during warm-up (12
+  times a run against 3 in session 1), and while Redis stayed frozen p99 was about 28 ms instead of 4 ms, because each
+  round of trial calls waits out the timeout.
+- With Redis healthy (the seconds before each freeze), p99 was no worse with longer timeouts (5.0–5.5 ms at 200 ms).
+- A frozen Redis costs about **twice the timeout** until the breakers open, since a request makes two calls.
+
+**Just-started gateways** (`STRICT`, `FAIL_CLOSED`, 300 requests/s, 6,000 requests, three runs each, order rotated;
+results vary widely between runs):
+
+| Timeout | Not decided by Redis, of 6,000 | Breaker openings, all three runs | 504 from the proxy, per run |
+|---|---|---|---|
+| 15 ms | 1,096–2,656 | 10 | 0 |
+| 100 ms | 1–1,210 | 4 | 14–99 |
+| 200 ms | 3–615 | 2 | 0–127 |
+
+(A 503 never reaches the mock service; with longer timeouts more requests did, while it was still cold.)
+
+**Outage test repeated with 200 ms**, Redis stopped and then frozen: `LOCAL_FALLBACK` admitted 99 as before, and none
+of the 10,500 requests in either run got an unexpected status. In the first 2 s, p99 was 22 ms when stopped and 421 ms
+(max 439) when frozen; after that about 3 ms. Redis decided `STRICT` again 5.4 s after the restart command and
+0.9–1.0 s after the unfreeze command.
+
+Not established: **why** calls take so long in a burst. The p99 of whole requests in a burst was 0.24–0.58 s on this laptop,
+which runs everything on 12 threads, so delay inside the gateways rather than in Redis is a likely cause, but it was not measured;
+other hardware may need a different timeout. Also not tested: larger bursts, combined settings, and a Redis that is
+slow but answers within the timeout (the breaker would stay closed while each `STRICT` request waited up to about twice
+the timeout).
+
+**Outcome: the default command timeout is now 200 ms.** Checked with the rebuilt gateways and no timeout option: no
+request of three more bursts, or of the 6 s after each, was left undecided; p99 was 5.4 ms with Redis healthy and
+420 ms in the first 2 s of a freeze. Each node's breaker opened once in the first seconds of the warm-up, on
+just-started gateways, and again for the freeze.
+
 ## Known limitations
 
-- **The breaker opens too easily on a healthy Redis** with the design's settings (15 ms timeout; 50% of 20 calls;
-  open 5 s): in 11 of 12 `STRICT` bursts of 800, and on just-started gateways (measured above). For at least 5 s such a
-  node holds `LOCAL_FALLBACK` rules to its share (even if it gets most of the traffic), lets `FAIL_OPEN` requests
-  through, and answers `FAIL_CLOSED` ones with **503: most requests in the 6 s after a burst**. `LOCAL_SYNC` rules are
-  affected once borrowed tokens run out. Candidates to try, none measured: a longer command timeout, a larger window,
-  a shorter open time. Do not rely on `FAIL_CLOSED` for traffic that bursts until this is tuned.
+- **The breaker can still open although Redis is healthy.** With the 200 ms timeout it did not in six bursts of 800,
+  but just-started gateways still left 3–615 of 6,000 requests undecided (three runs); larger bursts and other
+  hardware were not tested. While a node's breaker is open (at least 5 s), `LOCAL_FALLBACK` rules are held to its
+  share (even if it gets most of the traffic), `FAIL_OPEN` requests pass, and `FAIL_CLOSED` ones get **503**.
+  `LOCAL_SYNC` rules are affected once borrowed tokens run out.
+- **The 200 ms timeout makes a frozen or slow Redis cost more.** Until the breakers open, a request can wait about
+  0.4 s (two calls), and a request that is a later trial call about 0.2 s. A Redis that is slow but answers within
+  200 ms would not open the breaker at all, so every `STRICT` request could keep waiting (not tested). The design's
+  goal of under 10 ms p99 cannot hold while Redis calls are that slow.
 - **`LOCAL_FALLBACK` is approximate.** A node's share starts unused whatever was already spent in Redis, so during an
   outage or a burst of timeouts the cluster can admit about one extra limit on top of what Redis admitted, plus
   refill; with a limit smaller than N, up to N. Uneven traffic is held to 1/N on the busy node. A node that has never
@@ -495,7 +556,7 @@ an undecided request can be told apart.)
 - **Limits resume later after an outage than before the breaker:** it may be nearly 5 s into its wait when Redis
   returns. In a test with one gateway, restarting Redis at 7 different points of that cycle, checks resumed 1.1–5.7 s
   after Redis was started (about 1.5 s before the breaker); 3 gateways took 5.5 s once.
-- **`STRICT` is exact only while every Redis call answers within the 15 ms timeout**, which can fail with Redis
+- **`STRICT` is exact only while every Redis call answers within the command timeout**, which can fail with Redis
   healthy: on a freshly started gateway, and in a sudden burst on a warm one. Such a request is decided by its
   rule's `failure_mode`. Warming a node before it takes traffic would reduce this.
 - While gateways are switching to a new rule (a few milliseconds apart in the measured runs), one may still apply
@@ -526,5 +587,5 @@ an undecided request can be told apart.)
 ## Next: Phase 6 (observability)
 
 Micrometer metrics on `/metrics` (the design's list, including every decision made without Redis and the breaker's
-state), Prometheus and a Grafana dashboard. They would also show how often breakers open in real traffic. Tuning the
-breaker and timeout is open (see limitations); the design leaves tuning to Phase 7.
+state), Prometheus and a Grafana dashboard. They would also show how often breakers open in real traffic. The load
+tests in Phase 7 should check the 200 ms command timeout again, ideally on hardware like the deployment's.

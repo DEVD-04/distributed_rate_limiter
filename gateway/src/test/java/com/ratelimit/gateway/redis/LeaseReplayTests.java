@@ -87,7 +87,7 @@ class LeaseReplayTests {
 
     @Test
     void withTheDefaultTimeoutTheCallFailsAndTheReturnHasCountedAtMostOnce() throws Exception {
-        withGatewayClient(Duration.ofMillis(15), (setup, tokens) -> {
+        withGatewayClient(Duration.ofMillis(200), (setup, tokens) -> {
             sleep(200); // the connection is warm, so only the dropped reply can make the call fail
             setup.proxy().dropTheReplyToTheNextScriptCall();
 
