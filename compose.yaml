@@ -1,0 +1,171 @@
+# The whole system of the design's deployment section, on one machine:
+#   cp .env.example .env   (then fill it in)
+#   docker compose up --build
+# Only the load balancer, the admin API, Prometheus and Grafana are published, and only to this machine.
+name: ratelimit
+
+x-java: &java
+  restart: unless-stopped
+
+x-gateway: &gateway
+  <<: *java
+  build:
+    context: .
+    target: gateway
+  image: ratelimit-gateway
+  environment:
+    JAVA_TOOL_OPTIONS: -Xms64m -Xmx256m
+    GATEWAY_REDIS_URL: redis://redis:6379
+    # only the load balancer's X-Forwarded-For is believed
+    GATEWAY_TRUSTED_PROXIES: 172.28.0.10
+    # reachable by Prometheus inside the network; the port is not published
+    MANAGEMENT_SERVER_ADDRESS: 0.0.0.0
+  volumes:
+    - ./infra/gateway/application.yml:/app/config/application.yml:ro
+  depends_on:
+    redis:
+      condition: service_healthy
+    policy-service:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9464/metrics"]
+    interval: 5s
+    timeout: 3s
+    retries: 24
+
+x-mock: &mock
+  <<: *java
+  build:
+    context: .
+    target: mock-service
+  image: ratelimit-mock-service
+  healthcheck:
+    test: ["CMD", "nc", "-z", "127.0.0.1", "8081"]
+    interval: 5s
+    timeout: 3s
+    retries: 24
+
+services:
+  redis:
+    image: redis:7-alpine
+    # limiter state is disposable: nothing is written to disk, and when memory runs out the keys closest to
+    # expiring go first (the published rules have no expiry, so they are never evicted)
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb",
+              "--maxmemory-policy", "volatile-ttl"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ratelimit
+      POSTGRES_USER: ratelimit
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env (see .env.example)}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "ratelimit", "-d", "ratelimit"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  policy-service:
+    <<: *java
+    build:
+      context: .
+      target: policy-service
+    image: ratelimit-policy-service
+    environment:
+      JAVA_TOOL_OPTIONS: -Xms64m -Xmx256m
+      POLICY_DB_URL: jdbc:postgresql://postgres:5432/ratelimit
+      POLICY_DB_USER: ratelimit
+      POLICY_DB_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env (see .env.example)}
+      POLICY_ADMIN_TOKEN: ${POLICY_ADMIN_TOKEN:?set it in .env (see .env.example)}
+      POLICY_REDIS_URL: redis://redis:6379
+    ports:
+      - "127.0.0.1:${ADMIN_PORT:-8090}:8090" # the admin API has no TLS: this machine only
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "8090"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  mock-image-1:
+    <<: *mock
+    environment: { JAVA_TOOL_OPTIONS: -Xms32m -Xmx128m, SERVER_PORT: "8081", MOCK_INSTANCE_ID: image-1 }
+  mock-image-2:
+    <<: *mock
+    environment: { JAVA_TOOL_OPTIONS: -Xms32m -Xmx128m, SERVER_PORT: "8081", MOCK_INSTANCE_ID: image-2 }
+  mock-text-1:
+    <<: *mock
+    environment: { JAVA_TOOL_OPTIONS: -Xms32m -Xmx128m, SERVER_PORT: "8081", MOCK_INSTANCE_ID: text-1 }
+
+  # fixed addresses: the load balancer looks the gateways up once, so a recreated one must keep its address
+  gateway-1:
+    <<: *gateway
+    networks: { default: { ipv4_address: 172.28.0.11 } }
+  gateway-2:
+    <<: *gateway
+    networks: { default: { ipv4_address: 172.28.0.12 } }
+  gateway-3:
+    <<: *gateway
+    networks: { default: { ipv4_address: 172.28.0.13 } }
+
+  nginx:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8080}:8080"
+    networks:
+      default:
+        ipv4_address: 172.28.0.10 # fixed, because the gateways trust exactly this address
+    depends_on:
+      gateway-1: { condition: service_healthy }
+      gateway-2: { condition: service_healthy }
+      gateway-3: { condition: service_healthy }
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set it in .env (see .env.example)}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000" # not 3000 on the host, which development tools often hold
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+          gateway: 172.28.0.1
+          ip_range: 172.28.1.0/24 # other containers get addresses from here, leaving the fixed ones free

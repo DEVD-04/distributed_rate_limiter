@@ -17,7 +17,7 @@ records what is built, how to run it, and where the implementation departs from 
 | **3 Rules** | Shared `rules-core`, PostgreSQL schema, admin API, publishing to Redis, gateways loading and following rules and API keys | **Done** (455 tests; live 3-gateway proof with an outage passed) |
 | **4 LOCAL_SYNC** | Token leasing, gateway count, refills and expiry; bound and skew tests | **Done**, without `LOCAL_SYNC` for the leaky bucket, which was skipped (545 tests; live 3-gateway proof, results below) |
 | **5 Resilience** | Circuit breaker, local fallback limits, `failure_mode` | **Done** (594 tests; live 3-gateway proof, results below). Then tuned: Redis command timeout raised from 15 to 200 ms (see "Tuning") |
-| 6 Observability | Micrometer, `/metrics`, Prometheus, Grafana | In progress: steps 1-3 of 5 done (all the design's metrics, on a port of their own) |
+| 6 Observability | Micrometer, `/metrics`, Prometheus, Grafana | In progress: steps 1-4 of 5 done (all the design's metrics on a port of their own; Docker Compose with Prometheus). The Grafana dashboard is left |
 | 7 Hardening | Load tests, tuning, docs | Not started |
 
 ## Layout
@@ -57,6 +57,45 @@ Latency benchmarks are opt-in, and write their results to `gateway/build/benchma
 ```
 RUN_BENCHMARKS=1 ./gradlew :gateway:test --tests '*LimiterLatencyBenchmark'
 ```
+
+## Run everything with Docker Compose
+
+```
+cp .env.example .env       # then fill in the three secrets; .env is ignored by git
+docker compose up --build --detach --wait
+docker compose down        # stops it; add -v to delete the database too
+```
+
+This starts the design's deployment on one machine: nginx as the load balancer, 3 gateways, the policy service, 3 mock
+services (two "image", one "text"), PostgreSQL, Redis, Prometheus and Grafana. The images are built inside Docker, so
+the build needs the internet but no local Java or Gradle. Only these ports are published, **to this machine only**:
+
+| Address | What |
+|---|---|
+| `http://localhost:8080` | The API, through the load balancer |
+| `http://localhost:8090` | Admin API (`X-Admin-Token`) |
+| `http://localhost:9090` | Prometheus; it reads each gateway's metrics every 5 s |
+| `http://localhost:3001` | Grafana (user `admin`), with Prometheus already set up as its data source; no dashboard yet |
+
+Ports can be changed in `.env`. The database starts with the seeded rules and **no API keys**, so create one, then use it:
+
+```
+curl -H "X-Admin-Token: $POLICY_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  http://localhost:8090/admin/api-keys -d '{"userId":"demo","tier":"free"}'     # the token set in .env
+curl -i -H 'X-API-Key: <the key it printed>' http://localhost:8080/api/images/cat.png
+```
+
+- The gateways' settings for this setup are in `infra/gateway/application.yml` (routes), the rest in `compose.yaml`.
+- The load balancer **replaces** any `X-Forwarded-For` a client sends, and the gateways trust only its address, so a
+  client cannot choose the address it is limited by.
+- The load balancer and the gateways have fixed addresses on the Compose network (`172.28.0.0/16`; change it if it
+  clashes with one of yours). nginx looks the gateways up only at startup. When a recreated gateway had a new address,
+  it was sent nothing. nginx's `resolve` option cured that, but removing a stopped gateway from its list failed a
+  request that was waiting for it (502), so fixed addresses replaced it.
+- Metrics listen on all interfaces inside each gateway container, so that Prometheus can reach them; the port is not
+  published.
+- `POSTGRES_PASSWORD` takes effect when the database is first created. Changing it later needs the password changed
+  in PostgreSQL too, or `down -v`, which deletes the rules and keys.
 
 ## Run locally
 
@@ -609,8 +648,33 @@ request of three more bursts, or of the 6 s after each, was left undecided; p99 
 420 ms in the first 2 s of a freeze. Each node's breaker opened once in the first seconds of the warm-up, on
 just-started gateways, and again for the freeze.
 
+#### Docker Compose (Phase 6, step 4)
+
+Checked on one laptop (Docker VM with 12 CPUs and about 7 GB), from an empty database. A functional check, not a load test.
+
+| Check | Result |
+|---|---|
+| Start, images already built | all 12 containers up, health checks passing (about 50 s) |
+| Prometheus | all 3 gateways `up`; a query through Grafana's data source returned them |
+| Load balancer, 30 requests | 10 to each gateway, also after one gateway was recreated |
+| One limit across 3 gateways (10, then 1 per second) | 13 of 60 requests admitted over 4.0 s |
+| Both image mocks used | 7 and 6 of those 13 |
+| Rule changed to 25 through the admin API | Prometheus showed the new version on all 3 after 4.3 s (it reads every 5 s); a new user got 27 of 40 over 2.9 s |
+| Each gateway stopped in turn, 20 s of requests each (sent without a key, so 401 is expected) | all 249 got 401, no 502; the slowest took 2.07 s (nginx's 2 s connect timeout) |
+| Gateway stopped, then started again | Prometheus showed it down, then up, with the current rules version |
+| Client address | the mock saw the caller's real address; a made-up `X-Forwarded-For` was ignored, through nginx and straight to a gateway |
+| Metrics from outside | port 9464 not reachable from the host; `/metrics` through the load balancer got 401 |
+| Memory | about 1.45 GB for all containers, shortly after start, under almost no load |
+
+Not checked: a gateway killed abruptly or stopped while holding long requests, a run longer than a few minutes, and
+load.
+
 ## Known limitations
 
+- **The Compose setup is for one machine, not for production.** There is no TLS, Redis has no password, and Redis,
+  PostgreSQL and nginx are single copies. No volume is set up to keep Prometheus's or Grafana's data across
+  `docker compose down`. With Docker Desktop, requests from the host reach the load balancer from the Docker network's own address
+  (`172.28.0.1`), so all of them share one per-IP limit.
 - **The breaker can still open although Redis is healthy.** With the 200 ms timeout it did not in six bursts of 800,
   but just-started gateways still left 3–615 of 6,000 requests undecided (three runs); larger bursts and other
   hardware were not tested. While a node's breaker is open (at least 5 s), `LOCAL_FALLBACK` rules are held to its
@@ -650,14 +714,12 @@ just-started gateways, and again for the freeze.
   balancer timeout must exceed the longest wait of any leaky rule (up to 60 s).
 - The Lua scripts take time from Redis, so their tests use short real waits and assert bounds; they are timing-based.
 - A failed Redis call is handled by `failure_mode`; an error from anywhere else in the limiter gives the request a 500.
-- Nothing collects or shows the metrics yet: Prometheus and the dashboard are Phase 6, steps 4 and 5.
+- No dashboard shows the metrics yet (Phase 6, step 5). Prometheus collects them only in the Compose setup.
 - The proxy read timeout covers waiting for response headers, not a stall mid-body. `Location` headers are not rewritten.
 - The path where a client's upload fails mid-request (400, not counted against the upstream) is implemented but untested.
 - Real Tomcat answers TRACE with an empty 405 before the guard filter sees it; the guard's JSON 405 is covered by MockMvc tests only.
-- No `docker-compose.yml` yet; it arrives with the later phases (Postgres, policy service, Prometheus, Grafana).
 
 ## Next: the rest of Phase 6 (observability)
 
-(4) Docker Compose with the design's services, Prometheus included; (5) Grafana
-dashboard, proof, and the overhead of metrics. The design's optional alerts are left out (agreed). The load tests in
+(5) Grafana dashboard, proof, and the overhead of metrics. The design's optional alerts are left out (agreed). The load tests in
 Phase 7 should check the 200 ms command timeout again, ideally on hardware like the deployment's.

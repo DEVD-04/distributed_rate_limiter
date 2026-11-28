@@ -1,0 +1,14 @@
+# The gateway's settings that differ inside compose.yaml and are lists, which environment variables express
+# badly. Mounted as ./config/application.yml, which Spring reads over the file in the jar.
+gateway:
+  proxy:
+    routes:
+      - pattern: /api/images/**
+        service: image-service
+        instances:
+          - http://mock-image-1:8081
+          - http://mock-image-2:8081
+      - pattern: /api/text/**
+        service: text-service
+        instances:
+          - http://mock-text-1:8081

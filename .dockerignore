@@ -1,0 +1,14 @@
+# Keep the build context small, and keep secrets and local state out of images.
+.git
+.gradle
+.vscode
+.idea
+.env
+**/build
+**/bin
+**/out
+**/data
+**/*.log
+*.docx
+rate_limiter.txt
+infra
